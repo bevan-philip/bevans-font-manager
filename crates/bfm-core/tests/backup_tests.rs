@@ -185,31 +185,31 @@ fn an_invalid_schema_leaves_the_destination_intact() {
     let lib = TestLibrary::new();
     lib.db
         .conn()
-        .execute("UPDATE schema_migrations SET dirty = 1", [])
+        .pragma_update(None, "user_version", 7)
         .unwrap();
     let out = tempfile::tempdir().unwrap();
-    let archive = out.path().join("dirty.age");
+    let archive = out.path().join("newer.age");
     backup::create(&lib.db, &archive, &passphrase("p"), Overwrite::Refuse, FAST).unwrap();
     let dest = out.path().join("original.db");
     std::fs::write(&dest, "original library contents").unwrap();
     let error = backup::restore(&archive, &dest, &passphrase("p"), Overwrite::Force).unwrap_err();
     assert!(
-        matches!(error, BackupError::Db(db::DbError::Dirty(1))),
+        matches!(error, BackupError::Db(db::DbError::UnknownVersion(7))),
         "{error}"
     );
     assert_eq!(std::fs::read(&dest).unwrap(), b"original library contents");
-    assert_eq!(entries(out.path()), ["dirty.age", "original.db"]);
+    assert_eq!(entries(out.path()), ["newer.age", "original.db"]);
 }
 
 #[test]
 fn an_older_snapshot_is_migrated_forward() {
-    // A snapshot from before the first migration: no tables, no record.
+    // A snapshot from before the first migration: no tables, version 0.
     let lib = TestLibrary::new();
     lib.db
         .conn()
         .execute_batch(
             "DROP TABLE font_names; DROP TABLE font_file_faces; DROP TABLE fonts;
-             DROP TABLE font_files; DELETE FROM schema_migrations;",
+             DROP TABLE font_files; PRAGMA user_version = 0;",
         )
         .unwrap();
     let dir = tempfile::tempdir().unwrap();

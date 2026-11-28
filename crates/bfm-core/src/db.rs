@@ -1,34 +1,27 @@
 //! Opening the library database and running migrations.
 //!
-//! Migration state is kept in a `schema_migrations (version, dirty)` table, in
-//! the format golang-migrate uses.
+//! The schema version is SQLite's `user_version`: the number of migrations
+//! applied, 0 for a new database. Each migration sets it in the same
+//! transaction as its own changes, so a failed migration leaves both as they
+//! were.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 use thiserror::Error;
 
 /// The default library, relative to the working directory.
 pub const DEFAULT_PATH: &str = "./fonts.db";
 
-/// Every migration, in order.
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    up: include_str!("../migrations/000001_initial.up.sql"),
-}];
-
-struct Migration {
-    version: i64,
-    up: &'static str,
-}
+/// Every migration, in order. Migration `n` (from 1) takes the schema from
+/// version `n - 1` to `n`.
+const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_initial.sql")];
 
 #[derive(Debug, Error)]
 pub enum DbError {
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
-    #[error("Dirty database version {0}. Fix and force version.")]
-    Dirty(i64),
     #[error("database schema version {0} is newer than this app supports")]
     UnknownVersion(i64),
 }
@@ -83,58 +76,25 @@ impl Database {
     }
 }
 
-/// The migration state: no row means no migration has run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SchemaState {
-    Empty,
-    Clean(i64),
-    Dirty(i64),
+/// The migrations still to apply to a database at schema `version`, with the
+/// version each one leaves it at. Pure.
+fn pending(version: i64) -> Result<impl Iterator<Item = (i64, &'static str)>, DbError> {
+    let applied = usize::try_from(version)
+        .ok()
+        .filter(|&n| n <= MIGRATIONS.len())
+        .ok_or(DbError::UnknownVersion(version))?;
+    Ok((applied..MIGRATIONS.len()).map(|i| (i as i64 + 1, MIGRATIONS[i])))
 }
 
-fn schema_state(conn: &Connection) -> Result<SchemaState, DbError> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS schema_migrations (version uint64,dirty bool);
-         CREATE UNIQUE INDEX IF NOT EXISTS version_unique ON schema_migrations (version);",
-    )?;
-    let row: Option<(i64, bool)> = conn
-        .query_row(
-            "SELECT version, dirty FROM schema_migrations LIMIT 1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    Ok(match row {
-        None => SchemaState::Empty,
-        Some((version, true)) => SchemaState::Dirty(version),
-        Some((version, false)) => SchemaState::Clean(version),
-    })
-}
-
-/// Applies every migration newer than the recorded version, each in its own
-/// transaction together with the version update. Returns whether any ran.
+/// Applies every pending migration, each in its own transaction together with
+/// the version update. Returns whether any ran.
 fn migrate(conn: &mut Connection) -> Result<bool, DbError> {
-    let current = match schema_state(conn)? {
-        SchemaState::Dirty(version) => return Err(DbError::Dirty(version)),
-        SchemaState::Empty => None,
-        SchemaState::Clean(version) => {
-            if !MIGRATIONS.iter().any(|m| m.version == version) {
-                return Err(DbError::UnknownVersion(version));
-            }
-            Some(version)
-        }
-    };
-    let pending = MIGRATIONS
-        .iter()
-        .filter(|m| current.is_none_or(|v| m.version > v));
+    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     let mut migrated = false;
-    for migration in pending {
+    for (version, sql) in pending(version)? {
         let tx = conn.transaction()?;
-        tx.execute_batch(migration.up)?;
-        tx.execute("DELETE FROM schema_migrations", [])?;
-        tx.execute(
-            "INSERT INTO schema_migrations (version, dirty) VALUES (?1, ?2)",
-            (migration.version, false),
-        )?;
+        tx.execute_batch(sql)?;
+        tx.pragma_update(None, "user_version", version)?;
         tx.commit()?;
         migrated = true;
     }
@@ -247,16 +207,9 @@ mod tests {
             .unwrap();
         assert_eq!(
             tables,
-            [
-                "font_file_faces",
-                "font_files",
-                "font_names",
-                "fonts",
-                "schema_migrations"
-            ]
+            ["font_file_faces", "font_files", "font_names", "fonts"]
         );
-        let state = schema_state(opened.database.conn()).unwrap();
-        assert_eq!(state, SchemaState::Clean(1));
+        assert_eq!(user_version(opened.database.conn()), 1);
         opened.database.close().unwrap();
 
         let reopened = open(&path).unwrap();
@@ -275,23 +228,50 @@ mod tests {
         assert!(on);
     }
 
+    fn user_version(conn: &Connection) -> i64 {
+        conn.pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap()
+    }
+
     #[test]
-    fn dirty_and_unknown_versions_are_refused() {
+    fn pending_migrations_follow_the_recorded_version() {
+        let versions = |v| pending(v).map(|p| p.map(|(n, _)| n).collect::<Vec<_>>());
+        assert_eq!(versions(0).unwrap(), [1]);
+        assert_eq!(versions(1).unwrap(), [] as [i64; 0]);
+        assert!(matches!(versions(2), Err(DbError::UnknownVersion(2))));
+        assert!(matches!(versions(-1), Err(DbError::UnknownVersion(-1))));
+    }
+
+    #[test]
+    fn a_newer_version_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fonts.db");
-        let opened = open(&path).unwrap();
-        opened
-            .database
-            .conn()
-            .execute("UPDATE schema_migrations SET dirty = 1", [])
-            .unwrap();
-        drop(opened);
-        assert!(matches!(open(&path), Err(DbError::Dirty(1))));
-
+        drop(open(&path).unwrap());
         let conn = Connection::open(&path).unwrap();
-        conn.execute("UPDATE schema_migrations SET version = 7, dirty = 0", [])
-            .unwrap();
+        conn.pragma_update(None, "user_version", 7).unwrap();
         drop(conn);
         assert!(matches!(open(&path), Err(DbError::UnknownVersion(7))));
+    }
+
+    #[test]
+    fn a_failed_migration_leaves_the_version_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fonts.db");
+        // A table the first migration also creates, so it fails part way.
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE font_names (id INTEGER)")
+            .unwrap();
+        drop(conn);
+        assert!(matches!(open(&path), Err(DbError::Sqlite(_))));
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(user_version(&conn), 0);
+        let fonts: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name = 'fonts'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(fonts, 0);
     }
 }

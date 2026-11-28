@@ -6,8 +6,8 @@ A font library manager with a GPUI desktop app.
 
 - `crates/bfm-core`: everything except the user interface. It has no GPUI
   dependency, and tests drive it directly.
-  - `db`: opening the database and running migrations. Migration state is kept
-    in a golang-migrate-format `schema_migrations` table.
+  - `db`: opening the database and running migrations. The schema version is
+    SQLite's `user_version`.
   - `fontparse`: file formats, the raw `name` reader (`read-fonts`), canonical
     name selection and normalisation.
   - `sfnt`: the collection header and table directory, face extraction, and
