@@ -1,0 +1,28 @@
+[workspace]
+resolver = "3"
+members = ["crates/bfm-core", "crates/bfm-desktop"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+bfm-core = { path = "crates/bfm-core" }
+age = "0.11"
+hex = "0.4"
+# The version gpui-kit's skrifa already pulls in (rust-port-feature-guide.md §3.2).
+read-fonts = "0.40.1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+sha2 = "0.10"
+tempfile = "3"
+thiserror = "2"
+walkdir = "2.5"
+zeroize = "1.8"
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
