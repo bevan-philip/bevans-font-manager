@@ -1,0 +1,3 @@
+- Use functional core, imperative shell whenever possible & reasonable.
+- Ensure there are minimal to no implicit state machines.
+- Leverage the type system to make state machines explicit.
