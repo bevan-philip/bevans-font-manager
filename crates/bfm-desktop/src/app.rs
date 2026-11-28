@@ -1,4 +1,4 @@
-//! The library window (rust-port-feature-guide.md §7.1).
+//! The library window.
 //!
 //! The view holds the UI's copy of the library and runs every library
 //! operation on a worker thread through [`AppView::run`]: one at a time, with

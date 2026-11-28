@@ -2,8 +2,8 @@
 //!
 //! `rusqlite::Connection` is `Send` but not `Sync`, so the handle is a mutex
 //! rather than a read/write lock. Library work and specimen loads both take
-//! it, which serialises them just as the Go app's single connection did, and
-//! restore taking it waits for any specimen load to finish.
+//! it, which serialises them, and restore taking it waits for any specimen
+//! load to finish.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};

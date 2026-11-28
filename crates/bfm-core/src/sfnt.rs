@@ -3,7 +3,7 @@
 //!
 //! Everything here is a pure function of byte slices. `read-fonts` is used for
 //! reading table contents elsewhere; it does not write fonts, so extraction and
-//! the specimen rename are done here (rust-port-feature-guide.md §4.6, §9.1).
+//! the specimen rename are done here.
 
 use std::borrow::Cow;
 
@@ -91,8 +91,8 @@ pub fn is_collection(data: &[u8]) -> bool {
 }
 
 /// The offset of every face's table directory. A single-font file is a
-/// collection of one face at offset 0. Only the four headers in §3.1 are
-/// accepted.
+/// collection of one face at offset 0. Only `ttcf`, `0x00010000`, `OTTO` and
+/// `true` headers are accepted.
 pub fn face_offsets(data: &[u8]) -> Result<Vec<u32>, SfntError> {
     if data.len() < 12 {
         return Err(SfntError::TooShort);
@@ -278,7 +278,7 @@ fn align4(n: usize) -> usize {
 }
 
 /// Rewrites the `name` table of a standalone face so that it carries only the
-/// synthetic `family`, with subfamily `Regular` (§9.1). Every other table is
+/// synthetic `family`, with subfamily `Regular`. Every other table is
 /// kept verbatim. The input must not be a collection.
 pub fn rename_face(face: &[u8], family: &str) -> Result<Vec<u8>, SfntError> {
     if is_collection(face) {

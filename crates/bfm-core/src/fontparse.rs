@@ -1,5 +1,5 @@
 //! Font parsing: which files are fonts, the raw `name` records of every face,
-//! and the canonical names derived from them (rust-port-feature-guide.md §3).
+//! and the canonical names derived from them.
 //!
 //! Everything here is pure: it works on bytes and returns values.
 
@@ -202,7 +202,7 @@ pub fn read_raw_names(data: &[u8], offset: u32) -> Result<Vec<RawName>, String> 
     Ok(records)
 }
 
-/// Decodes one record under the rules of §3.2. `None` means skip the record.
+/// Decodes one record. `None` means skip the record.
 fn decode(
     platform_id: u16,
     encoding_id: u16,
@@ -256,7 +256,7 @@ impl Selection {
     }
 
     /// `self` if it found a value, otherwise `fallback`; a placeholder from
-    /// the fallback wins over one from `self`, as in the Go code.
+    /// the fallback wins over one from `self`.
     fn or_else(self, fallback: impl FnOnce() -> Selection) -> Selection {
         match self {
             Self::Found(_) => self,
@@ -269,12 +269,8 @@ impl Selection {
     }
 }
 
-/// Chooses one value for `name_id` (§3.3). The preference order is Windows
-/// Unicode English, Macintosh English, any Unicode record, then any record.
-///
-/// The Go code's fifth step, falling back to the sfnt library's own name
-/// lookup, is not needed: that lookup reads the same records in the same
-/// encodings this reader already decodes.
+/// Chooses one value for `name_id`. The preference order is Windows Unicode
+/// English, Macintosh English, any Unicode record, then any record.
 pub fn select(raw: &[RawName], name_id: u16) -> Selection {
     let preferences: [fn(&RawName) -> bool; 4] = [
         is_windows_unicode_english,
@@ -300,7 +296,7 @@ pub fn select(raw: &[RawName], name_id: u16) -> Selection {
 }
 
 fn canonical_names(raw: &[RawName], index: u32) -> Result<CanonicalNames, ParseError> {
-    // The typographic names win unconditionally (§9 item 2).
+    // The typographic names win unconditionally.
     let family =
         match select(raw, name_id::TYPOGRAPHIC_FAMILY).or_else(|| select(raw, name_id::FAMILY)) {
             Selection::Found(family) => family,
@@ -327,7 +323,7 @@ fn canonical_names(raw: &[RawName], index: u32) -> Result<CanonicalNames, ParseE
     })
 }
 
-/// Values that broken webfont conversions write in place of a name (§3.4).
+/// Values that broken webfont conversions write in place of a name.
 pub fn is_placeholder(value: &str) -> bool {
     matches!(
         value.trim().to_lowercase().as_str(),
@@ -378,7 +374,7 @@ impl FaceKey {
 }
 
 /// The weight and slant a face declares, used to request exactly that face
-/// from the text system (§9.1 item 3).
+/// from the text system.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FaceStyle {
     pub weight: u16,

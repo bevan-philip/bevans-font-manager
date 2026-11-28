@@ -1,9 +1,7 @@
-//! Encrypted backup and restore of the whole library
-//! (rust-port-feature-guide.md §6).
+//! Encrypted backup and restore of the whole library.
 //!
 //! A backup is an age (scrypt passphrase) stream of a raw SQLite file, so any
-//! conforming age implementation reads backups made by the Go app and this
-//! one alike.
+//! conforming age implementation can read it.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Write};

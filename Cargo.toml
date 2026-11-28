@@ -10,7 +10,7 @@ edition = "2024"
 bfm-core = { path = "crates/bfm-core" }
 age = "0.11"
 hex = "0.4"
-# The version gpui-kit's skrifa already pulls in (rust-port-feature-guide.md §3.2).
+# The version gpui-kit's skrifa already pulls in.
 read-fonts = "0.40.1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 sha2 = "0.10"

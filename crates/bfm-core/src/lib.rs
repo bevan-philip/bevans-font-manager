@@ -1,7 +1,6 @@
 //! The font library: everything except the user interface.
 //!
 //! The desktop app drives these modules; tests drive them without a window.
-//! See `rust-port-feature-guide.md` for the behaviour each module reproduces.
 
 pub mod backup;
 pub mod db;

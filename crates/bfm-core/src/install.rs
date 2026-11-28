@@ -1,5 +1,4 @@
-//! Installing library faces into the per-user font folder
-//! (rust-port-feature-guide.md §4.8).
+//! Installing library faces into the per-user font folder.
 //!
 //! Choosing targets and deciding what to do with each face are pure
 //! functions. [`install`] then writes files and calls the registration step it

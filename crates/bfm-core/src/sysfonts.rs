@@ -1,6 +1,5 @@
 //! The OS's fonts: where they live, which faces are installed, and how a
-//! newly written font file is registered (rust-port-feature-guide.md §4.7,
-//! §4.8).
+//! newly written font file is registered.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};

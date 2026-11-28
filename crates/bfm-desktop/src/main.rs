@@ -18,7 +18,7 @@ use gpui_kit::*;
 const TITLE: &str = "Bevan's Font Manager";
 
 /// `-db <path>` (also `--db`, `-db=<path>`); the default is `./fonts.db`,
-/// relative to the working directory, as in the Go app.
+/// relative to the working directory.
 fn database_path(args: impl Iterator<Item = String>) -> Result<PathBuf, String> {
     let mut args = args.peekable();
     let mut path = PathBuf::from(db::DEFAULT_PATH);

@@ -1,5 +1,4 @@
-//! Drawing a library face with GPUI's text system
-//! (rust-port-feature-guide.md §9.1).
+//! Drawing a library face with GPUI's text system.
 //!
 //! GPUI draws text by family name only, and fonts it has loaded can never be
 //! removed. So each face is extracted, renamed to a family no other face can

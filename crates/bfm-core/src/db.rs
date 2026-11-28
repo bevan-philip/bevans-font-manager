@@ -1,10 +1,7 @@
-//! Opening the library database and running migrations
-//! (rust-port-feature-guide.md §2.3).
+//! Opening the library database and running migrations.
 //!
-//! Migration state is kept in golang-migrate's `schema_migrations (version,
-//! dirty)` table, in the same format golang-migrate writes, so libraries and
-//! backups made by the Go app open here without conversion, and the other way
-//! round.
+//! Migration state is kept in a `schema_migrations (version, dirty)` table, in
+//! the format golang-migrate uses.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -12,10 +9,10 @@ use std::time::Duration;
 use rusqlite::{Connection, OptionalExtension};
 use thiserror::Error;
 
-/// The default library, relative to the working directory, as in the Go app.
+/// The default library, relative to the working directory.
 pub const DEFAULT_PATH: &str = "./fonts.db";
 
-/// Every migration, in order. The version numbers are golang-migrate's.
+/// Every migration, in order.
 const MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     up: include_str!("../migrations/000001_initial.up.sql"),
@@ -86,7 +83,7 @@ impl Database {
     }
 }
 
-/// golang-migrate's state: no row means no migration has run.
+/// The migration state: no row means no migration has run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SchemaState {
     Empty,
@@ -144,7 +141,7 @@ fn migrate(conn: &mut Connection) -> Result<bool, DbError> {
     Ok(migrated)
 }
 
-/// The SQL of every query. Kept in one place so the lazy-BLOB test (§2.4) can
+/// The SQL of every query. Kept in one place so the lazy-BLOB test can
 /// check that no list or search query selects `font_files.data`.
 pub mod sql {
     pub const LIST_FONTS: &str = "

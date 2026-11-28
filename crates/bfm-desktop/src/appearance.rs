@@ -1,6 +1,5 @@
 //! Light and dark mode. The choice is kept in a one-line file in the user's
-//! configuration directory, not in the library: the library schema is shared
-//! with the Go app and stays unchanged.
+//! configuration directory, not in the library.
 
 use std::ffi::OsString;
 use std::path::PathBuf;

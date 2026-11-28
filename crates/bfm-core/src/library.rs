@@ -1,5 +1,4 @@
-//! Library operations: import, folder import, list, delete and face bytes
-//! (rust-port-feature-guide.md §4.1–4.5).
+//! Library operations: import, folder import, list, delete and face bytes.
 //!
 //! Each operation takes an open connection. The decisions (which file, which
 //! faces, duplicates within a file) are pure functions; only `store` and the
@@ -17,7 +16,7 @@ use crate::fontparse::{self, FaceKey, FontFormat, ParseError, ParsedFace};
 use crate::ids::{CancelToken, Cancelled, FontFileId, FontId};
 use crate::sfnt::{self, SfntError};
 
-/// The row every front end works with (§2.5). Never carries font bytes.
+/// The row every front end works with. Never carries font bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FontRow {
     pub font_id: FontId,
@@ -92,8 +91,8 @@ pub struct PreparedImport {
     pub faces: Vec<ParsedFace>,
 }
 
-/// Steps 1–4 of §4.1 for bytes already read from `path`: format, digest,
-/// parse, and duplicate faces within the file. Pure.
+/// The decisions of an import, for bytes already read from `path`: format,
+/// digest, parse, and duplicate faces within the file. Pure.
 pub fn prepare_import(path: &Path, data: Vec<u8>) -> Result<PreparedImport, ImportError> {
     let format = FontFormat::from_path(path)
         .ok_or_else(|| ImportError::UnsupportedExtension(path.to_path_buf()))?;
@@ -381,7 +380,7 @@ pub struct DeleteResult {
 
 /// Deletes a batch of files in one transaction. Missing IDs are recorded and
 /// do not stop the batch; any other error rolls back the whole batch. Faces
-/// and raw names go with their file (cascade and trigger, §2.2).
+/// and raw names go with their file (cascade and trigger).
 pub fn delete_files(
     conn: &mut Connection,
     ids: &[FontFileId],
@@ -409,7 +408,7 @@ pub enum FaceDataError {
 }
 
 /// The standalone bytes of one face: the stored file, or the face extracted
-/// from a collection (§4.5).
+/// from a collection.
 pub fn face_data(
     conn: &Connection,
     file: FontFileId,
