@@ -44,9 +44,13 @@ fn backup_and_restore_round_trip() {
     .unwrap();
     assert!(created.plaintext_bytes > 0);
     assert!(created.encrypted_bytes > created.plaintext_bytes);
-    // No working files are left in either folder.
+    // No working files are left in either folder. The library is still open,
+    // so its WAL and shared-memory files are there.
     assert_eq!(entries(out.path()), ["fonts.db.age"]);
-    assert_eq!(entries(lib.dir.path()), ["fonts.db"]);
+    assert_eq!(
+        entries(lib.dir.path()),
+        ["fonts.db", "fonts.db-shm", "fonts.db-wal"]
+    );
 
     let restore_dir = tempfile::tempdir().unwrap();
     let dest = restore_dir.path().join("restored.db");

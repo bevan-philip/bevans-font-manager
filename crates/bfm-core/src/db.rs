@@ -26,7 +26,7 @@ pub enum DbError {
     UnknownVersion(i64),
 }
 
-/// An open library database: one connection with foreign keys on.
+/// An open library database: one connection in WAL mode with foreign keys on.
 #[derive(Debug)]
 pub struct Database {
     conn: Connection,
@@ -45,9 +45,11 @@ pub struct Opened {
 /// a decrypted snapshot.
 pub fn open(path: &Path) -> Result<Opened, DbError> {
     let mut conn = Connection::open(path)?;
-    conn.pragma_update(None, "foreign_keys", "ON")?;
-    conn.busy_timeout(Duration::from_millis(5000))?;
+    configure(&conn)?;
     let migrated = migrate(&mut conn)?;
+    // Recommended once on opening a long-lived connection: analyzes only the
+    // tables that need it, with a bounded cost.
+    conn.execute_batch("PRAGMA optimize = 0x10002")?;
     Ok(Opened {
         database: Database {
             conn,
@@ -55,6 +57,19 @@ pub fn open(path: &Path) -> Result<Opened, DbError> {
         },
         migrated,
     })
+}
+
+/// Per-connection settings. WAL with `synchronous = NORMAL` makes a commit a
+/// WAL append with no fsync; the WAL is synced at checkpoints. A crash cannot
+/// corrupt the database, but a power loss can drop the last few commits.
+///
+/// The journal mode is stored in the file and persists; the others do not.
+fn configure(conn: &Connection) -> Result<(), DbError> {
+    conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get::<_, String>(0))?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.busy_timeout(Duration::from_millis(5000))?;
+    Ok(())
 }
 
 impl Database {
@@ -70,9 +85,13 @@ impl Database {
         &self.path
     }
 
-    /// Closes the connection, reporting any error. Dropping also closes it.
+    /// Runs `PRAGMA optimize`, then closes the connection, checkpointing and
+    /// removing the WAL. The connection is closed even if optimizing fails;
+    /// either error is reported. Dropping also closes it, without optimizing.
     pub fn close(self) -> Result<(), DbError> {
-        self.conn.close().map_err(|(_, e)| DbError::Sqlite(e))
+        let optimized = self.conn.execute_batch("PRAGMA optimize");
+        self.conn.close().map_err(|(_, e)| DbError::Sqlite(e))?;
+        Ok(optimized?)
     }
 }
 
@@ -226,6 +245,33 @@ mod tests {
             .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
             .unwrap();
         assert!(on);
+    }
+
+    #[test]
+    fn the_connection_uses_wal_with_normal_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let opened = open(&dir.path().join("fonts.db")).unwrap();
+        let conn = opened.database.conn();
+        let mode: String = conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        // 1 is NORMAL.
+        let sync: i64 = conn
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .unwrap();
+        assert_eq!(sync, 1);
+    }
+
+    #[test]
+    fn closing_removes_the_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fonts.db");
+        let opened = open(&path).unwrap();
+        assert!(dir.path().join("fonts.db-wal").exists());
+        opened.database.close().unwrap();
+        assert!(!dir.path().join("fonts.db-wal").exists());
+        assert!(!dir.path().join("fonts.db-shm").exists());
     }
 
     fn user_version(conn: &Connection) -> i64 {

@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OptionalExtension, Transaction};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -127,7 +127,10 @@ pub fn import_file(conn: &mut Connection, path: &Path) -> Result<Imported, Impor
     }
     let data = std::fs::read(path)?;
     let prepared = prepare_import(path, data)?;
-    let tx = conn.transaction()?;
+    // Immediate: `store` reads before it writes, and a deferred transaction
+    // that must upgrade to a write lock fails at once if another connection
+    // holds it, without waiting out the busy timeout.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let imported = store(&tx, &prepared)?;
     tx.commit()?;
     Ok(imported)
@@ -385,7 +388,7 @@ pub fn delete_files(
     conn: &mut Connection,
     ids: &[FontFileId],
 ) -> Result<DeleteResult, rusqlite::Error> {
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut result = DeleteResult::default();
     for &id in ids {
         match tx.execute(sql::DELETE_FONT_FILE, [id])? {
