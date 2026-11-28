@@ -13,20 +13,25 @@ use bfm_core::install::{self, InstallEnv, InstallResult, InstallTarget};
 use bfm_core::library::{self, FontRow};
 use bfm_core::sysfonts;
 use bfm_core::{CancelToken, FontFileId, SecretString};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::tag::Tag;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, Theme, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, Theme, WindowExt as _,
     h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::appearance::{self, Appearance};
-use crate::model::{self, EmptyState, ImportSummary, Knowledge, Scope};
+use crate::model::{self, Badge, EmptyState, ImportSummary, Knowledge, SamplePreset, Scope};
 use crate::passphrase::{Confirmation, PassphraseForm, Submit};
 use crate::specimen::{self, LoadedFonts, Specimen};
 use crate::worker::{Library, Workers};
@@ -35,7 +40,7 @@ gpui_kit::actions!(font_list, [SelectNext, SelectPrevious]);
 
 const CONTEXT: &str = "FontList";
 const ROW_HEIGHT: f32 = 52.;
-const DEFAULT_SAMPLE: &str = "The quick brown fox\njumps over the lazy dog.\n0123456789 & @ # ! ?";
+const APP_GROUP: &str = "app";
 const DEFAULT_SIZE: f32 = 40.;
 
 pub fn init(cx: &mut App) {
@@ -94,7 +99,7 @@ impl AppView {
         let sample = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .rows(3)
-                .default_value(DEFAULT_SAMPLE)
+                .default_value(SamplePreset::Pangram.text())
         });
         let slider = cx.new(|_| {
             SliderState::new()
@@ -907,30 +912,150 @@ impl AppView {
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
         let busy = self.busy();
-        let button = |id: &'static str, label: &'static str| {
-            Button::new(id).label(label).small().disabled(busy)
-        };
+        let view = cx.entity().downgrade();
+        let visible = self.visible.len();
+        let has_rows = !self.rows.is_empty();
         let appearance_buttons = Appearance::ALL.map(|appearance| {
+            let icon = match appearance {
+                Appearance::System => IconName::Monitor,
+                Appearance::Light => IconName::Sun,
+                Appearance::Dark => IconName::Moon,
+            };
             Button::new(SharedString::from(format!(
                 "appearance-{}",
                 appearance.label()
             )))
-            .label(appearance.label())
+            .icon(icon)
             .small()
+            .tooltip(appearance.label())
             .selected(self.appearance == appearance)
         });
-        v_flex()
-            .gap_2()
+        h_flex()
+            .px_3()
+            .py_2()
+            .gap_3()
+            .justify_between()
+            .items_center()
+            .border_b_1()
+            .border_color(theme.border)
             .child(
                 h_flex()
-                    .justify_between()
+                    .gap_2()
                     .items_center()
+                    .child(Icon::new(IconName::Type).size_5().text_color(theme.primary))
                     .child(
                         div()
                             .font_weight(FontWeight::BOLD)
                             .child("Bevan's Font Manager"),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Button::new("import")
+                            .primary()
+                            .small()
+                            .icon(IconName::Plus)
+                            .label("Import")
+                            .dropdown_caret(true)
+                            .disabled(busy)
+                            .dropdown_menu({
+                                let view = view.clone();
+                                move |menu, _, _| {
+                                    menu.item(menu_item(
+                                        &view,
+                                        "Font files…",
+                                        IconName::FilePlus,
+                                        busy,
+                                        Self::choose_files,
+                                    ))
+                                    .item(menu_item(
+                                        &view,
+                                        "Folder…",
+                                        IconName::FolderPlus,
+                                        busy,
+                                        Self::choose_folder,
+                                    ))
+                                }
+                            }),
                     )
+                    .child(
+                        Button::new("install")
+                            .small()
+                            .icon(IconName::Download)
+                            .label("Install")
+                            .dropdown_caret(true)
+                            .disabled(busy || !has_rows)
+                            .dropdown_menu({
+                                let view = view.clone();
+                                move |menu, _, _| {
+                                    menu.item(menu_item(
+                                        &view,
+                                        format!("Install filtered ({visible})"),
+                                        IconName::ListFilter,
+                                        busy || visible == 0,
+                                        Self::install_filtered,
+                                    ))
+                                    .item(menu_item(
+                                        &view,
+                                        "Install entire library",
+                                        IconName::Library,
+                                        busy || !has_rows,
+                                        Self::install_all,
+                                    ))
+                                }
+                            }),
+                    )
+                    .child(
+                        Button::new("check-installed")
+                            .small()
+                            .icon(IconName::CheckCheck)
+                            .label("Check installed")
+                            .tooltip("Scan the system fonts to see which faces are installed")
+                            .disabled(busy)
+                            .on_click(cx.listener(|t, _, w, cx| t.scan(w, cx))),
+                    )
+                    .child(
+                        Button::new("backup")
+                            .small()
+                            .icon(IconName::DatabaseBackup)
+                            .label("Backup")
+                            .dropdown_caret(true)
+                            .disabled(busy)
+                            .dropdown_menu_with_anchor(Anchor::TopRight, {
+                                let view = view.clone();
+                                move |menu, _, _| {
+                                    menu.item(menu_item(
+                                        &view,
+                                        "Export backup…",
+                                        IconName::Upload,
+                                        busy,
+                                        Self::choose_backup_destination,
+                                    ))
+                                    .item(menu_item(
+                                        &view,
+                                        "Import backup…",
+                                        IconName::ArchiveRestore,
+                                        busy,
+                                        Self::choose_backup_source,
+                                    ))
+                                }
+                            }),
+                    )
+                    .child(
+                        Button::new("refresh")
+                            .small()
+                            .ghost()
+                            .icon(IconName::RefreshCw)
+                            .tooltip("Reload the library")
+                            .disabled(busy)
+                            .on_click(cx.listener(|t, _, w, cx| t.reload(w, cx))),
+                    )
+                    .child(div().w(px(1.)).h(px(20.)).bg(theme.border))
                     .child(
                         ButtonGroup::new("appearance")
                             .outline()
@@ -944,80 +1069,82 @@ impl AppView {
                             })),
                     ),
             )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(
-                        button("import-font", "Import font")
-                            .on_click(cx.listener(|t, _, w, cx| t.choose_files(w, cx))),
-                    )
-                    .child(
-                        button("import-folder", "Import folder")
-                            .on_click(cx.listener(|t, _, w, cx| t.choose_folder(w, cx))),
-                    )
-                    .child(
-                        button("check-installed", "Check installed")
-                            .on_click(cx.listener(|t, _, w, cx| t.scan(w, cx))),
-                    )
-                    .child(
-                        button("refresh", "Refresh")
-                            .on_click(cx.listener(|t, _, w, cx| t.reload(w, cx))),
-                    )
-                    .child(
-                        button("export-backup", "Export backup").on_click(
-                            cx.listener(|t, _, w, cx| t.choose_backup_destination(w, cx)),
-                        ),
-                    )
-                    .child(
-                        button("import-backup", "Import backup")
-                            .on_click(cx.listener(|t, _, w, cx| t.choose_backup_source(w, cx))),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        button("install-filtered", "Install filtered")
-                            .disabled(busy || self.visible.is_empty())
-                            .on_click(cx.listener(|t, _, w, cx| t.install_filtered(w, cx))),
-                    )
-                    .child(
-                        button("install-all", "Install entire library")
-                            .on_click(cx.listener(|t, _, w, cx| t.install_all(w, cx))),
-                    ),
-            )
     }
 
     fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let scope_buttons = Scope::ALL.map(|scope| {
+        let counts = model::scope_counts(&self.rows, &self.knowledge);
+        let scanned = self.knowledge.is_scanned();
+        let scope_buttons = Scope::ALL.into_iter().zip(counts).map(|(scope, count)| {
             Button::new(SharedString::from(format!("scope-{}", scope.label())))
-                .label(scope.label())
+                .label(model::scope_label(scope, count, scanned))
                 .small()
                 .selected(self.scope == scope)
         });
+        let list: AnyElement = if self.visible.is_empty() {
+            v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child(self.empty.title())
+                .into_any_element()
+        } else {
+            div()
+                .size_full()
+                .child(
+                    uniform_list(
+                        "font-list",
+                        self.visible.len(),
+                        cx.processor(|this, range: Range<usize>, _, cx| {
+                            this.render_rows(range, cx)
+                        }),
+                    )
+                    .track_scroll(&self.list_scroll)
+                    .size_full(),
+                )
+                .child(Scrollbar::vertical(&self.list_scroll).mode(ScrollbarMode::Always))
+                .into_any_element()
+        };
         v_flex()
             .size_full()
             .gap_2()
             .pr_2()
-            .child(Input::new(&self.search).cleanable(true))
             .child(
-                ButtonGroup::new("scope")
-                    .outline()
-                    .disabled(self.busy())
-                    .children(scope_buttons)
-                    .on_click(cx.listener(|this, selected: &Vec<usize>, window, cx| {
-                        if let Some(scope) = selected.first().and_then(|ix| Scope::ALL.get(*ix)) {
-                            this.set_scope(*scope, window, cx);
-                        }
-                    })),
+                Input::new(&self.search)
+                    .prefix(
+                        Icon::new(IconName::Search)
+                            .small()
+                            .text_color(theme.muted_foreground),
+                    )
+                    .cleanable(true),
             )
             .child(
-                div()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child(model::count_label(self.visible.len(), self.rows.len())),
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        ButtonGroup::new("scope")
+                            .outline()
+                            .disabled(self.busy())
+                            .children(scope_buttons)
+                            .on_click(cx.listener(|this, selected: &Vec<usize>, window, cx| {
+                                if let Some(scope) =
+                                    selected.first().and_then(|ix| Scope::ALL.get(*ix))
+                                {
+                                    this.set_scope(*scope, window, cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(model::count_label(self.visible.len(), self.rows.len())),
+                    ),
             )
             .child(
                 div()
@@ -1030,22 +1157,14 @@ impl AppView {
                     .on_action(
                         cx.listener(|this, _: &SelectPrevious, _, cx| this.step_selection(-1, cx)),
                     )
+                    .relative()
                     .flex_1()
                     .min_h_0()
+                    .overflow_hidden()
                     .border_1()
                     .border_color(theme.border)
                     .rounded(theme.radius)
-                    .child(
-                        uniform_list(
-                            "font-list",
-                            self.visible.len(),
-                            cx.processor(|this, range: Range<usize>, _, cx| {
-                                this.render_rows(range, cx)
-                            }),
-                        )
-                        .track_scroll(&self.list_scroll)
-                        .size_full(),
-                    ),
+                    .child(list),
             )
     }
 
@@ -1056,41 +1175,70 @@ impl AppView {
             .filter_map(|ix| self.visible.get(ix).map(|row| (ix, row)))
             .map(|(ix, row)| {
                 let is_selected = Some(row.font_id) == selected;
+                let badge = self.knowledge.state(row.font_id).badge().map(|badge| {
+                    match badge {
+                        Badge::Installed => Tag::success().outline(),
+                        Badge::NotInstalled => Tag::secondary().outline(),
+                    }
+                    .small()
+                    .flex_shrink_0()
+                    .child(badge.label())
+                });
                 // The height is fixed for uniform_list, so the two lines get
                 // explicit line heights and sit centred with a small gap, and
-                // a rule separates each row from the next.
-                v_flex()
+                // a rule separates each row from the next. A bar on the left
+                // marks the selection; the right padding clears the scrollbar.
+                h_flex()
                     .id(ix)
                     .w_full()
                     .h(px(ROW_HEIGHT))
-                    .px_3()
-                    .gap(px(2.))
-                    .justify_center()
+                    .pl_3()
+                    .pr_5()
+                    .gap_2()
+                    .items_center()
                     .overflow_hidden()
+                    .relative()
                     .border_b_1()
                     .border_color(theme.border)
                     .when(is_selected, |d| {
-                        d.bg(theme.list_active).text_color(theme.foreground)
+                        d.bg(theme.list_active).text_color(theme.foreground).child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .bottom_0()
+                                .w(px(3.))
+                                .bg(theme.primary),
+                        )
                     })
                     .when(!is_selected, |d| d.hover(|d| d.bg(theme.list_hover)))
                     .child(
-                        div()
-                            .text_size(px(14.))
-                            .line_height(px(18.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(row.family_name.clone()),
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .line_height(px(18.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .overflow_hidden()
+                                    .child(row.family_name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .line_height(px(16.))
+                                    .text_color(theme.muted_foreground)
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .overflow_hidden()
+                                    .child(model::row_detail(row)),
+                            ),
                     )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .line_height(px(16.))
-                            .text_color(theme.muted_foreground)
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(model::row_detail(row, self.knowledge.state(row.font_id))),
-                    )
+                    .children(badge)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.list_focus.focus(window, cx);
                         this.select_index(ix, cx);
@@ -1099,16 +1247,96 @@ impl AppView {
             .collect()
     }
 
-    fn render_detail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Replaces the sample with a preset. Programmatic edits emit no input
+    /// event, so the view re-renders itself.
+    fn set_sample(&mut self, preset: SamplePreset, window: &mut Window, cx: &mut Context<Self>) {
+        self.sample.update(cx, |sample, cx| {
+            sample.set_value(preset.text().to_string(), window, cx)
+        });
+        cx.notify();
+    }
+
+    /// Moves the slider to `size`. Programmatic moves emit no slider event, so
+    /// the size is set here too.
+    fn set_size(&mut self, size: f32, window: &mut Window, cx: &mut Context<Self>) {
+        self.size = size;
+        self.slider
+            .update(cx, |slider, cx| slider.set_value(size, window, cx));
+        cx.notify();
+    }
+
+    fn render_empty(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let (title, metadata) = match &self.selected {
-            Some(row) => (model::title(row), model::metadata(row)),
-            None => (
-                self.empty.title().to_string(),
-                self.empty.hint().to_string(),
-            ),
+        let empty = self.empty;
+        let icon = match empty {
+            EmptyState::NoMatches => IconName::SearchX,
+            EmptyState::Loading | EmptyState::EmptyLibrary => IconName::Type,
         };
-        let selection_disabled = self.busy() || self.selected.is_none();
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .p_6()
+            .child(
+                div()
+                    .size_12()
+                    .mb_2()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .bg(theme.muted)
+                    .child(Icon::new(icon).size_6().text_color(theme.muted_foreground)),
+            )
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(empty.title()),
+            )
+            .child(
+                div()
+                    .max_w(px(360.))
+                    .text_sm()
+                    .text_center()
+                    .text_color(theme.muted_foreground)
+                    .child(empty.hint()),
+            )
+            .when(empty.offers_import(), |d| {
+                d.child(
+                    h_flex()
+                        .mt_2()
+                        .gap_2()
+                        .child(
+                            Button::new("empty-import-files")
+                                .primary()
+                                .icon(IconName::FilePlus)
+                                .label("Import fonts…")
+                                .disabled(self.busy())
+                                .on_click(cx.listener(|t, _, w, cx| t.choose_files(w, cx))),
+                        )
+                        .child(
+                            Button::new("empty-import-folder")
+                                .icon(IconName::FolderPlus)
+                                .label("Import folder…")
+                                .disabled(self.busy())
+                                .on_click(cx.listener(|t, _, w, cx| t.choose_folder(w, cx))),
+                        ),
+                )
+            })
+    }
+
+    fn render_detail(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(row) = &self.selected else {
+            return div()
+                .size_full()
+                .pl_3()
+                .child(self.render_empty(cx))
+                .into_any_element();
+        };
+        let theme = cx.theme();
+        let busy = self.busy();
         let sample = self.sample.read(cx).value();
         let specimen: AnyElement = match &self.specimen {
             Specimen::Ready(font) => v_flex()
@@ -1125,49 +1353,92 @@ impl AppView {
                         })
                 }))
                 .into_any_element(),
-            Specimen::Unavailable(e) => div()
+            Specimen::Unavailable(e) => h_flex()
+                .gap_2()
+                .items_center()
+                .text_sm()
                 .text_color(theme.muted_foreground)
-                .child(format!("Preview unavailable: {e}"))
+                .child(Tag::warning().small().child("Preview unavailable"))
+                .child(e.clone())
                 .into_any_element(),
-            Specimen::Loading { .. } => div()
+            Specimen::Loading { .. } => h_flex()
+                .gap_2()
+                .items_center()
+                .text_sm()
                 .text_color(theme.muted_foreground)
-                .child("Loading preview...")
+                .child(Spinner::new().small())
+                .child("Loading preview…")
                 .into_any_element(),
             Specimen::None => div().into_any_element(),
         };
+        let presets = SamplePreset::ALL.map(|preset| {
+            Button::new(SharedString::from(format!("preset-{}", preset.label())))
+                .label(preset.label())
+                .ghost()
+                .xsmall()
+                .on_click(cx.listener(move |t, _, w, cx| t.set_sample(preset, w, cx)))
+        });
+        let quick_sizes = model::QUICK_SIZES.map(|size| {
+            Button::new(SharedString::from(format!("size-{size}")))
+                .label(format!("{size:.0}"))
+                .ghost()
+                .xsmall()
+                .selected((self.size - size).abs() < 0.5)
+                .on_click(cx.listener(move |t, _, w, cx| t.set_size(size, w, cx)))
+        });
         v_flex()
             .size_full()
             .pl_3()
-            .gap_2()
+            .gap_3()
             .child(
-                div()
-                    .font_weight(FontWeight::BOLD)
-                    .text_lg()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .overflow_hidden()
-                    .child(title),
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_2xl()
+                            .font_weight(FontWeight::BOLD)
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .overflow_hidden()
+                            .child(row.family_name.clone()),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .text_color(theme.muted_foreground)
+                                    .child(row.subfamily_name.clone()),
+                            )
+                            .children(
+                                model::metadata_tags(row)
+                                    .into_iter()
+                                    .map(|tag| Tag::secondary().outline().small().child(tag)),
+                            ),
+                    ),
             )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .overflow_hidden()
-                    .child(metadata),
-            )
-            .child(div().h(px(1.)).bg(theme.border))
             .child(
                 div()
                     .id("specimen")
                     .flex_1()
                     .min_h_0()
+                    .p_5()
                     .overflow_y_scroll()
+                    .rounded(theme.radius)
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary)
                     .child(specimen),
             )
-            .child(div().h(px(1.)).bg(theme.border))
-            .child(div().text_sm().child("Preview text"))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(div().text_sm().child("Preview text"))
+                    .child(h_flex().gap_1().children(presets)),
+            )
             .child(Textarea::new(&self.sample))
             .child(
                 h_flex()
@@ -1177,54 +1448,127 @@ impl AppView {
                     .child(div().flex_1().child(Slider::new(&self.slider)))
                     .child(
                         div()
-                            .w(px(52.))
+                            .w(px(48.))
                             .text_sm()
+                            .text_right()
                             .child(format!("{:.0} px", self.size)),
-                    ),
+                    )
+                    .child(h_flex().gap_1().children(quick_sizes)),
             )
             .child(
                 h_flex()
-                    .gap_2()
+                    .justify_between()
                     .child(
                         Button::new("install-selected")
+                            .primary()
+                            .icon(IconName::Download)
                             .label("Install font file")
-                            .disabled(selection_disabled)
+                            .disabled(busy)
                             .on_click(cx.listener(|t, _, w, cx| t.install_selected(w, cx))),
                     )
                     .child(
                         Button::new("delete-selected")
                             .danger()
+                            .outline()
+                            .icon(IconName::Trash)
                             .label("Delete from library")
-                            .disabled(selection_disabled)
+                            .disabled(busy)
                             .on_click(cx.listener(|t, _, w, cx| t.delete_selected(w, cx))),
                     ),
             )
+            .into_any_element()
     }
 
     fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let path = std::path::absolute(self.library.path())
-            .unwrap_or_else(|_| self.library.path().to_path_buf());
-        v_flex()
-            .gap_1()
-            .pt_2()
+        let path: SharedString = std::path::absolute(self.library.path())
+            .unwrap_or_else(|_| self.library.path().to_path_buf())
+            .display()
+            .to_string()
+            .into();
+        h_flex()
+            .h(px(30.))
+            .px_3()
+            .gap_3()
+            .items_center()
             .border_t_1()
             .border_color(theme.border)
+            .bg(theme.secondary)
+            .text_xs()
             .child(
                 h_flex()
+                    .flex_1()
+                    .min_w_0()
                     .gap_2()
-                    .items_start()
-                    .when(self.busy(), |d| d.child(Spinner::new().small()))
-                    .child(div().flex_1().text_sm().child(self.status.clone())),
+                    .items_center()
+                    .when(self.busy(), |d| d.child(Spinner::new().xsmall()))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .overflow_hidden()
+                            .child(self.status.clone()),
+                    ),
             )
             .child(
-                div()
-                    .text_xs()
+                h_flex()
+                    .id("library-path")
+                    .max_w(relative(0.5))
+                    .gap_1()
+                    .items_center()
                     .text_color(theme.muted_foreground)
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .overflow_hidden()
-                    .child(format!("Library: {}", path.display())),
+                    .child(Icon::new(IconName::Database).xsmall())
+                    .child(
+                        div()
+                            .min_w_0()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .overflow_hidden()
+                            .child(path.clone()),
+                    )
+                    .tooltip(move |window, cx| Tooltip::new(path.clone()).build(window, cx)),
+            )
+    }
+
+    /// Shown while files are dragged over the window. GPUI applies the
+    /// group's drag-over style, so the view keeps no drag state.
+    fn render_drop_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        div()
+            .absolute()
+            .inset_0()
+            .p_3()
+            .invisible()
+            .group_drag_over::<ExternalPaths>(APP_GROUP, |style| style.visible())
+            .child(
+                v_flex()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .rounded(theme.radius)
+                    .border_2()
+                    .border_dashed()
+                    .border_color(theme.primary)
+                    .bg(theme.background.opacity(0.9))
+                    .child(
+                        Icon::new(IconName::Upload)
+                            .size_10()
+                            .text_color(theme.primary),
+                    )
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Drop fonts to import"),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child("Font files (TTF, OTF, TTC, OTC) or folders"),
+                    ),
             )
     }
 }
@@ -1234,9 +1578,9 @@ impl Render for AppView {
         let theme = cx.theme();
         v_flex()
             .id("app")
+            .group(APP_GROUP)
+            .relative()
             .size_full()
-            .p_3()
-            .gap_3()
             .bg(theme.background)
             .text_color(theme.foreground)
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
@@ -1250,14 +1594,32 @@ impl Render for AppView {
             }))
             .child(self.render_toolbar(cx))
             .child(
-                div().flex_1().min_h_0().child(
+                div().flex_1().min_h_0().p_3().child(
                     h_resizable("split")
                         .child(resizable_panel().size(px(400.)).child(self.render_list(cx)))
                         .child(resizable_panel().child(self.render_detail(cx))),
                 ),
             )
             .child(self.render_footer(cx))
+            .child(self.render_drop_overlay(cx))
     }
+}
+
+/// A dropdown item that runs `action` on the view.
+fn menu_item(
+    view: &WeakEntity<AppView>,
+    label: impl Into<SharedString>,
+    icon: IconName,
+    disabled: bool,
+    action: fn(&mut AppView, &mut Window, &mut Context<AppView>),
+) -> PopupMenuItem {
+    let view = view.clone();
+    PopupMenuItem::new(label)
+        .icon(icon)
+        .disabled(disabled)
+        .on_click(move |_, window, cx| {
+            view.update(cx, |this, cx| action(this, window, cx)).ok();
+        })
 }
 
 /// Imports every path, as a folder or a file, then reloads the rows.

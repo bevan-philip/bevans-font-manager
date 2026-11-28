@@ -3,6 +3,7 @@
 
 pub mod app;
 pub mod appearance;
+pub mod assets;
 pub mod model;
 pub mod passphrase;
 pub mod specimen;

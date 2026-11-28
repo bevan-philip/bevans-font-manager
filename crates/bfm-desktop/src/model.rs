@@ -44,6 +44,31 @@ impl InstallState {
             InstallState::NotInstalled => "Not installed",
         }
     }
+
+    /// The badge a list row shows; unchecked faces show none.
+    pub fn badge(self) -> Option<Badge> {
+        match self {
+            InstallState::NotChecked => None,
+            InstallState::Installed => Some(Badge::Installed),
+            InstallState::NotInstalled => Some(Badge::NotInstalled),
+        }
+    }
+}
+
+/// A row's install badge. The view maps each to a tag style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Badge {
+    Installed,
+    NotInstalled,
+}
+
+impl Badge {
+    pub fn label(self) -> &'static str {
+        match self {
+            Badge::Installed => "Installed",
+            Badge::NotInstalled => "Not installed",
+        }
+    }
 }
 
 /// What the app knows about installed faces. The system scan is slow, so it
@@ -125,6 +150,32 @@ pub fn filter_rows(
         .collect()
 }
 
+/// How many rows each scope would show, in [`Scope::ALL`] order, ignoring
+/// the search.
+pub fn scope_counts(rows: &[FontRow], knowledge: &Knowledge) -> [usize; 3] {
+    Scope::ALL.map(|scope| match scope {
+        Scope::All => rows.len(),
+        Scope::Installed => rows
+            .iter()
+            .filter(|row| knowledge.state(row.font_id) == InstallState::Installed)
+            .count(),
+        Scope::NotInstalled => rows
+            .iter()
+            .filter(|row| knowledge.state(row.font_id) == InstallState::NotInstalled)
+            .count(),
+    })
+}
+
+/// A scope button's label: with its count once a scan has run, since before
+/// that the installed counts are incomplete.
+pub fn scope_label(scope: Scope, count: usize, scanned: bool) -> String {
+    if scanned {
+        format!("{} {count}", scope.label())
+    } else {
+        scope.label().to_string()
+    }
+}
+
 /// After re-filtering: keep the selection if it is still visible, otherwise
 /// select the first visible row.
 pub fn reselect(visible: &[FontRow], previous: Option<FontId>) -> Option<usize> {
@@ -168,36 +219,94 @@ impl EmptyState {
             Self::NoMatches => "Change the search or installed filter.",
         }
     }
+
+    /// Whether the empty state offers an import button.
+    pub fn offers_import(self) -> bool {
+        self == Self::EmptyLibrary
+    }
 }
 
 pub fn count_label(visible: usize, total: usize) -> String {
     format!("{visible} of {total} font faces")
 }
 
-/// `Subfamily · FORMAT · <state>`.
-pub fn row_detail(row: &FontRow, state: InstallState) -> String {
+/// `Subfamily · FORMAT`. The install state is a separate badge.
+pub fn row_detail(row: &FontRow) -> String {
     format!(
-        "{}  ·  {}  ·  {}",
+        "{}  ·  {}",
         row.subfamily_name,
-        row.format.as_str().to_uppercase(),
-        state.label()
+        row.format.as_str().to_uppercase()
     )
 }
 
-pub fn title(row: &FontRow) -> String {
-    format!("{} · {}", row.family_name, row.subfamily_name)
+/// The facts the preview shows as tags: PostScript name (when present),
+/// format, file and face.
+pub fn metadata_tags(row: &FontRow) -> Vec<String> {
+    row.postscript_name
+        .iter()
+        .cloned()
+        .chain([
+            row.format.as_str().to_uppercase(),
+            format!("file {}", row.font_file_id),
+            format!("face {}", row.collection_index),
+        ])
+        .collect()
 }
 
-/// `PostScriptName · FORMAT · file N · face I`.
-pub fn metadata(row: &FontRow) -> String {
-    format!(
-        "{} · {} · file {} · face {}",
-        row.postscript_name.as_deref().unwrap_or(""),
-        row.format.as_str().to_uppercase(),
-        row.font_file_id,
-        row.collection_index
-    )
+/// Ready-made preview texts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SamplePreset {
+    Pangram,
+    Alphabet,
+    Numerals,
+    Paragraph,
 }
+
+impl SamplePreset {
+    pub const ALL: [SamplePreset; 4] = [
+        SamplePreset::Pangram,
+        SamplePreset::Alphabet,
+        SamplePreset::Numerals,
+        SamplePreset::Paragraph,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SamplePreset::Pangram => "Pangram",
+            SamplePreset::Alphabet => "Alphabet",
+            SamplePreset::Numerals => "Numerals",
+            SamplePreset::Paragraph => "Paragraph",
+        }
+    }
+
+    pub fn text(self) -> &'static str {
+        match self {
+            SamplePreset::Pangram => {
+                "The quick brown fox
+jumps over the lazy dog.
+0123456789 & @ # ! ?"
+            }
+            SamplePreset::Alphabet => {
+                "ABCDEFGHIJKLM
+NOPQRSTUVWXYZ
+abcdefghijklm
+nopqrstuvwxyz"
+            }
+            SamplePreset::Numerals => {
+                "0123456789
+½ ¼ ¾ % ‰ + − × ÷ = ≠
+$ € £ ¥ ¢ # & @ § ¶
+( ) [ ] { } “ ” ‘ ’ « » … – —"
+            }
+            SamplePreset::Paragraph => {
+                "Typography is the craft of endowing human language with a durable                  visual form. A good typeface disappears into the reading; a great                  one rewards the reader who stops to look."
+            }
+        }
+    }
+}
+
+/// Size shortcuts beside the size slider, in pixels.
+pub const QUICK_SIZES: [f32; 3] = [24., 48., 72.];
 
 pub fn faces_in_file(rows: &[FontRow], file: bfm_core::FontFileId) -> usize {
     rows.iter().filter(|row| row.font_file_id == file).count()
@@ -397,15 +506,34 @@ mod tests {
     #[test]
     fn labels_match_the_go_app() {
         let r = row(4, "Go", "Bold", FontFormat::Ttc);
-        assert_eq!(
-            row_detail(&r, InstallState::NotChecked),
-            "Bold  ·  TTC  ·  Not checked"
-        );
-        assert_eq!(title(&r), "Go · Bold");
-        assert_eq!(metadata(&r), "Go-Bold · TTC · file 4 · face 0");
+        assert_eq!(row_detail(&r), "Bold  ·  TTC");
+        assert_eq!(metadata_tags(&r), ["Go-Bold", "TTC", "file 4", "face 0"]);
         assert_eq!(count_label(2, 886), "2 of 886 font faces");
         assert_eq!(EmptyState::for_rows(0), EmptyState::EmptyLibrary);
         assert_eq!(EmptyState::for_rows(3), EmptyState::NoMatches);
+    }
+
+    #[test]
+    fn badges_and_scope_counts_follow_knowledge() {
+        assert_eq!(InstallState::NotChecked.badge(), None);
+        assert_eq!(InstallState::Installed.badge(), Some(Badge::Installed));
+        assert_eq!(
+            InstallState::NotInstalled.badge(),
+            Some(Badge::NotInstalled)
+        );
+
+        assert_eq!(scope_counts(&rows(), &Knowledge::default()), [3, 0, 0]);
+        let scanned = Knowledge::Scanned([(FontId(1), true), (FontId(2), false)].into());
+        assert_eq!(scope_counts(&rows(), &scanned), [3, 1, 1]);
+        assert_eq!(scope_label(Scope::Installed, 1, true), "Installed 1");
+        assert_eq!(scope_label(Scope::Installed, 0, false), "Installed");
+    }
+
+    #[test]
+    fn only_the_empty_library_offers_import() {
+        assert!(EmptyState::EmptyLibrary.offers_import());
+        assert!(!EmptyState::NoMatches.offers_import());
+        assert!(!EmptyState::Loading.offers_import());
     }
 
     #[test]

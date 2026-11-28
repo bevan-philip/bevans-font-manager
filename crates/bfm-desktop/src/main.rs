@@ -93,7 +93,7 @@ fn main() {
     let workers = Workers::default();
     let (app_library, app_workers) = (library.clone(), workers.clone());
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(bfm_desktop::assets::AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             app::init(cx);
