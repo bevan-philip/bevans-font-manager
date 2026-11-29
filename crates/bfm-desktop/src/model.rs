@@ -7,6 +7,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use bfm_core::fontparse::normalize_comparison;
 use bfm_core::install::InstallResult;
 use bfm_core::library::{FileError, FontRow};
+use bfm_core::sysfonts::InstalledSet;
 use bfm_core::{FontFileId, FontId};
 
 /// Which rows the list shows.
@@ -32,24 +33,16 @@ impl Scope {
 /// Whether one face is installed, as far as the app knows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallState {
-    NotChecked,
+    Unknown,
     Installed,
     NotInstalled,
 }
 
 impl InstallState {
-    pub fn label(self) -> &'static str {
-        match self {
-            InstallState::NotChecked => "Not checked",
-            InstallState::Installed => "Installed",
-            InstallState::NotInstalled => "Not installed",
-        }
-    }
-
-    /// The badge a list row shows; unchecked faces show none.
+    /// The badge a list row shows; faces of unknown state show none.
     pub fn badge(self) -> Option<Badge> {
         match self {
-            InstallState::NotChecked => None,
+            InstallState::Unknown => None,
             InstallState::Installed => Some(Badge::Installed),
             InstallState::NotInstalled => Some(Badge::NotInstalled),
         }
@@ -83,12 +76,7 @@ impl Badge {
 /// are. Otherwise (nothing installed, something unchecked) there is none.
 pub fn family_badge(faces: &[FontRow], knowledge: &Knowledge) -> Option<Badge> {
     let total = faces.len();
-    let count = |state| {
-        faces
-            .iter()
-            .filter(|f| knowledge.state(f.font_id) == state)
-            .count()
-    };
+    let count = |state| faces.iter().filter(|f| knowledge.state(f) == state).count();
     let installed = count(InstallState::Installed);
     if total == 0 {
         None
@@ -103,47 +91,106 @@ pub fn family_badge(faces: &[FontRow], knowledge: &Knowledge) -> Option<Badge> {
     }
 }
 
-/// What the app knows about installed faces. The system scan is slow, so it
-/// runs only on demand; until then only faces the app itself installed are
-/// known. Import, reload and restore reset this to `Unscanned`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Knowledge {
-    /// No scan has run. `marked` are faces installed in this session.
-    Unscanned { marked: HashSet<FontId> },
-    /// A scan ran; faces absent from the map were imported after it.
-    Scanned(HashMap<FontId, bool>),
+/// What a finished scan of the system fonts found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScanReport {
+    pub installed: InstalledSet,
+    /// One line per system font file that could not be read.
+    pub unreadable: Vec<String>,
 }
 
-impl Default for Knowledge {
-    fn default() -> Self {
-        Knowledge::Unscanned {
-            marked: HashSet::new(),
-        }
-    }
+/// What the app knows about installed faces. The system fonts are scanned in
+/// the background when the window opens, on refresh and after each install.
+/// A face is matched by name, so faces imported after a scan are known too.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Knowledge {
+    /// The first scan has not finished.
+    #[default]
+    Checking,
+    /// The latest successful scan, plus faces installed since.
+    Known(ScanReport),
+    /// No scan has succeeded.
+    Unavailable(String),
 }
 
 impl Knowledge {
-    pub fn state(&self, id: FontId) -> InstallState {
-        let known = match self {
-            Knowledge::Unscanned { marked } => marked.contains(&id).then_some(true),
-            Knowledge::Scanned(map) => map.get(&id).copied(),
-        };
-        match known {
-            None => InstallState::NotChecked,
-            Some(true) => InstallState::Installed,
-            Some(false) => InstallState::NotInstalled,
+    pub fn state(&self, row: &FontRow) -> InstallState {
+        match self {
+            Knowledge::Known(report) if report.installed.contains(row) => InstallState::Installed,
+            Knowledge::Known(_) => InstallState::NotInstalled,
+            Knowledge::Checking | Knowledge::Unavailable(_) => InstallState::Unknown,
         }
     }
 
-    pub fn is_scanned(&self) -> bool {
-        matches!(self, Knowledge::Scanned(_))
+    pub fn is_known(&self) -> bool {
+        matches!(self, Knowledge::Known(_))
     }
 
-    /// Marks faces as installed without a rescan.
-    pub fn mark_installed(&mut self, ids: impl IntoIterator<Item = FontId>) {
+    /// Takes in a finished scan. A failed scan keeps what an earlier one
+    /// found, so a failed rescan never hides known states.
+    pub fn after_scan(self, scan: Result<ScanReport, String>) -> Knowledge {
+        match (self, scan) {
+            (_, Ok(report)) => Knowledge::Known(report),
+            (known @ Knowledge::Known(_), Err(_)) => known,
+            (_, Err(error)) => Knowledge::Unavailable(error),
+        }
+    }
+
+    /// Marks faces as installed until the next scan reports them. Nothing is
+    /// marked before a scan has succeeded, since the other faces' states are
+    /// still unknown.
+    pub fn mark_installed<'a>(&mut self, rows: impl IntoIterator<Item = &'a FontRow>) {
+        if let Knowledge::Known(report) = self {
+            report
+                .installed
+                .0
+                .extend(rows.into_iter().map(FontRow::key));
+        }
+    }
+}
+
+/// A note the status bar shows about the system font scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScanNote {
+    Checking,
+    /// The scan finished but some system files could not be read.
+    Unreadable(Vec<String>),
+    Failed(String),
+}
+
+impl ScanNote {
+    /// The note for `knowledge`, while a scan is or is not `running`. A
+    /// clean, finished scan needs none.
+    pub fn of(knowledge: &Knowledge, running: bool) -> Option<Self> {
+        match knowledge {
+            _ if running => Some(ScanNote::Checking),
+            Knowledge::Checking => Some(ScanNote::Checking),
+            Knowledge::Known(report) if report.unreadable.is_empty() => None,
+            Knowledge::Known(report) => Some(ScanNote::Unreadable(report.unreadable.clone())),
+            Knowledge::Unavailable(error) => Some(ScanNote::Failed(error.clone())),
+        }
+    }
+
+    pub fn label(&self) -> String {
         match self {
-            Knowledge::Unscanned { marked } => marked.extend(ids),
-            Knowledge::Scanned(map) => map.extend(ids.into_iter().map(|id| (id, true))),
+            ScanNote::Checking => "Checking installed fonts…".into(),
+            ScanNote::Unreadable(files) => {
+                format!(
+                    "{} unreadable",
+                    plural(files.len(), "system font", "system fonts")
+                )
+            }
+            ScanNote::Failed(_) => "Installed fonts unknown".into(),
+        }
+    }
+
+    pub fn tooltip(&self) -> String {
+        match self {
+            ScanNote::Checking => "Scanning the system font folders".into(),
+            ScanNote::Unreadable(_) => "Their faces are not counted as installed. \
+                                        Click for the list."
+                .into(),
+            ScanNote::Failed(error) => format!("The system fonts could not be scanned: {error}"),
         }
     }
 }
@@ -174,8 +221,8 @@ pub fn filter_rows(
     rows.iter()
         .filter(|row| match scope {
             Scope::All => true,
-            Scope::Installed => knowledge.state(row.font_id) == InstallState::Installed,
-            Scope::NotInstalled => knowledge.state(row.font_id) == InstallState::NotInstalled,
+            Scope::Installed => knowledge.state(row) == InstallState::Installed,
+            Scope::NotInstalled => knowledge.state(row) == InstallState::NotInstalled,
         })
         .filter(|row| search_text(row).contains(&query))
         .cloned()
@@ -189,19 +236,18 @@ pub fn scope_counts(rows: &[FontRow], knowledge: &Knowledge) -> [usize; 3] {
         Scope::All => rows.len(),
         Scope::Installed => rows
             .iter()
-            .filter(|row| knowledge.state(row.font_id) == InstallState::Installed)
+            .filter(|row| knowledge.state(row) == InstallState::Installed)
             .count(),
         Scope::NotInstalled => rows
             .iter()
-            .filter(|row| knowledge.state(row.font_id) == InstallState::NotInstalled)
+            .filter(|row| knowledge.state(row) == InstallState::NotInstalled)
             .count(),
     })
 }
 
-/// A scope button's label: with its count once a scan has run, since before
-/// that the installed counts are incomplete.
-pub fn scope_label(scope: Scope, count: usize, scanned: bool) -> String {
-    if scanned {
+/// A scope button's label: with its count once install states are known.
+pub fn scope_label(scope: Scope, count: usize, known: bool) -> String {
+    if known {
         format!("{} {count}", scope.label())
     } else {
         scope.label().to_string()
@@ -592,10 +638,6 @@ impl ImportSummary {
     }
 }
 
-pub fn scan_status(faces: usize, unreadable: usize) -> String {
-    format!("Checked {faces} faces; {unreadable} system files unreadable.")
-}
-
 pub fn file_failures(errors: &[FileError]) -> Vec<String> {
     errors.iter().map(ToString::to_string).collect()
 }
@@ -710,9 +752,23 @@ mod tests {
         rows.iter().map(|r| r.font_id.0).collect()
     }
 
+    /// A finished scan that found the faces of `rows` with these IDs.
+    fn known(installed: &[i64]) -> Knowledge {
+        Knowledge::Known(ScanReport {
+            installed: InstalledSet(
+                rows()
+                    .iter()
+                    .filter(|r| installed.contains(&r.font_id.0))
+                    .map(FontRow::key)
+                    .collect(),
+            ),
+            unreadable: Vec::new(),
+        })
+    }
+
     #[test]
     fn search_is_trimmed_case_insensitive_and_covers_format() {
-        let k = Knowledge::default();
+        let k = Knowledge::Checking;
         assert_eq!(
             ids(&filter_rows(&rows(), "  go BOLD ", Scope::All, &k)),
             [2]
@@ -726,33 +782,81 @@ mod tests {
     }
 
     #[test]
-    fn scopes_hide_unknown_rows() {
-        let unscanned = Knowledge::default();
-        assert!(filter_rows(&rows(), "", Scope::Installed, &unscanned).is_empty());
-        assert!(filter_rows(&rows(), "", Scope::NotInstalled, &unscanned).is_empty());
-
-        let scanned = Knowledge::Scanned([(FontId(1), true), (FontId(2), false)].into());
+    fn scopes_hide_rows_until_states_are_known() {
+        for unknown in [Knowledge::Checking, Knowledge::Unavailable("no".into())] {
+            assert!(filter_rows(&rows(), "", Scope::Installed, &unknown).is_empty());
+            assert!(filter_rows(&rows(), "", Scope::NotInstalled, &unknown).is_empty());
+        }
+        let scanned = known(&[1]);
         assert_eq!(
             ids(&filter_rows(&rows(), "", Scope::Installed, &scanned)),
             [1]
         );
         assert_eq!(
             ids(&filter_rows(&rows(), "", Scope::NotInstalled, &scanned)),
-            [2]
+            [2, 3]
         );
     }
 
     #[test]
-    fn marking_installed_works_before_and_after_a_scan() {
-        let mut k = Knowledge::default();
-        k.mark_installed([FontId(3)]);
-        assert_eq!(k.state(FontId(3)), InstallState::Installed);
-        assert_eq!(k.state(FontId(1)), InstallState::NotChecked);
-        assert!(!k.is_scanned());
+    fn faces_match_a_scan_by_name_including_faces_imported_after_it() {
+        let k = known(&[1]);
+        let reimported = row(99, "GO", "regular", FontFormat::Otf);
+        assert_eq!(k.state(&reimported), InstallState::Installed);
+        let new = row(100, "Go", "Black", FontFormat::Otf);
+        assert_eq!(k.state(&new), InstallState::NotInstalled);
+    }
 
-        let mut k = Knowledge::Scanned([(FontId(1), false)].into());
-        k.mark_installed([FontId(1)]);
-        assert_eq!(k.state(FontId(1)), InstallState::Installed);
+    #[test]
+    fn marking_installed_needs_a_finished_scan() {
+        let inter = &rows()[2];
+        let mut checking = Knowledge::Checking;
+        checking.mark_installed([inter]);
+        assert_eq!(checking.state(inter), InstallState::Unknown);
+
+        let mut k = known(&[]);
+        k.mark_installed([inter]);
+        assert_eq!(k.state(inter), InstallState::Installed);
+        assert_eq!(k.state(&rows()[0]), InstallState::NotInstalled);
+    }
+
+    #[test]
+    fn a_failed_rescan_keeps_the_last_known_states() {
+        let failed = || Err("denied".to_string());
+        assert_eq!(
+            Knowledge::Checking.after_scan(failed()),
+            Knowledge::Unavailable("denied".into())
+        );
+        assert_eq!(known(&[1]).after_scan(failed()), known(&[1]));
+        let fresh = match known(&[2]) {
+            Knowledge::Known(report) => Ok(report),
+            _ => unreachable!(),
+        };
+        assert_eq!(known(&[1]).after_scan(fresh.clone()), known(&[2]));
+        assert_eq!(
+            Knowledge::Unavailable("x".into()).after_scan(fresh),
+            known(&[2])
+        );
+    }
+
+    #[test]
+    fn the_status_bar_notes_running_unreadable_and_failed_scans() {
+        assert_eq!(
+            ScanNote::of(&Knowledge::Checking, true),
+            Some(ScanNote::Checking)
+        );
+        // A rescan shows the old states and says it is checking.
+        assert_eq!(ScanNote::of(&known(&[1]), true), Some(ScanNote::Checking));
+        assert_eq!(ScanNote::of(&known(&[1]), false), None);
+        let unreadable = Knowledge::Known(ScanReport {
+            installed: InstalledSet::default(),
+            unreadable: vec!["a.ttf: bad".into(), "b.ttf: bad".into()],
+        });
+        let note = ScanNote::of(&unreadable, false).unwrap();
+        assert_eq!(note.label(), "2 system fonts unreadable");
+        let failed = ScanNote::of(&Knowledge::Unavailable("denied".into()), false).unwrap();
+        assert_eq!(failed.label(), "Installed fonts unknown");
+        assert!(failed.tooltip().ends_with("denied"));
     }
 
     fn key(name: &str) -> FamilyKey {
@@ -841,25 +945,16 @@ mod tests {
     #[test]
     fn family_badges_summarise_their_faces() {
         let go = &group_families(rows())[0].faces;
-        assert_eq!(family_badge(go, &Knowledge::default()), None);
-        let mut marked = Knowledge::default();
-        marked.mark_installed([FontId(1)]);
+        assert_eq!(family_badge(go, &Knowledge::Checking), None);
         assert_eq!(
-            family_badge(go, &marked),
+            family_badge(go, &known(&[1])),
             Some(Badge::Partial {
                 installed: 1,
                 total: 2
             })
         );
-        let state = |a, b| Knowledge::Scanned([(FontId(1), a), (FontId(2), b)].into());
-        assert_eq!(family_badge(go, &state(true, true)), Some(Badge::Installed));
-        assert_eq!(
-            family_badge(go, &state(false, false)),
-            Some(Badge::NotInstalled)
-        );
-        // Imported after the scan: unknown, and nothing installed.
-        let partial_scan = Knowledge::Scanned([(FontId(1), false)].into());
-        assert_eq!(family_badge(go, &partial_scan), None);
+        assert_eq!(family_badge(go, &known(&[1, 2])), Some(Badge::Installed));
+        assert_eq!(family_badge(go, &known(&[])), Some(Badge::NotInstalled));
         assert_eq!(
             Badge::Partial {
                 installed: 3,
@@ -915,16 +1010,15 @@ mod tests {
 
     #[test]
     fn badges_and_scope_counts_follow_knowledge() {
-        assert_eq!(InstallState::NotChecked.badge(), None);
+        assert_eq!(InstallState::Unknown.badge(), None);
         assert_eq!(InstallState::Installed.badge(), Some(Badge::Installed));
         assert_eq!(
             InstallState::NotInstalled.badge(),
             Some(Badge::NotInstalled)
         );
 
-        assert_eq!(scope_counts(&rows(), &Knowledge::default()), [3, 0, 0]);
-        let scanned = Knowledge::Scanned([(FontId(1), true), (FontId(2), false)].into());
-        assert_eq!(scope_counts(&rows(), &scanned), [3, 1, 1]);
+        assert_eq!(scope_counts(&rows(), &Knowledge::Checking), [3, 0, 0]);
+        assert_eq!(scope_counts(&rows(), &known(&[1])), [3, 1, 2]);
         assert_eq!(scope_label(Scope::Installed, 1, true), "Installed 1");
         assert_eq!(scope_label(Scope::Installed, 0, false), "Installed");
     }

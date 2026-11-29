@@ -10,7 +10,7 @@ use bfm_core::SecretString;
 use bfm_core::db;
 use bfm_desktop::app::{self, AppView};
 use bfm_desktop::appearance::{self, Appearance};
-use bfm_desktop::model::Selection;
+use bfm_desktop::model::{InstallState, Scope, Selection};
 use bfm_desktop::specimen::Specimen;
 use bfm_desktop::worker::{Library, Workers};
 use gpui_kit::component::{ActiveTheme as _, Root};
@@ -38,6 +38,13 @@ fn settle(cx: &mut VisualTestContext, mut done: impl FnMut(&mut VisualTestContex
 
 fn idle(cx: &mut VisualTestContext, view: &Entity<AppView>) {
     settle(cx, |cx| view.read_with(cx, |v, _| !v.is_busy()));
+}
+
+/// Waits for library work and the background system font scan.
+fn idle_and_scanned(cx: &mut VisualTestContext, view: &Entity<AppView>) {
+    settle(cx, |cx| {
+        view.read_with(cx, |v, _| !v.is_busy() && !v.is_scanning())
+    });
 }
 
 struct Harness {
@@ -68,7 +75,7 @@ fn open(cx: &mut TestAppContext) -> (Harness, Entity<AppView>, &mut VisualTestCo
     let view = root.read_with(cx, |root, _| {
         root.view().clone().downcast::<AppView>().unwrap()
     });
-    idle(cx, &view);
+    idle_and_scanned(cx, &view);
     (
         Harness {
             _dir: dir,
@@ -336,8 +343,51 @@ fn backup_round_trip_wrong_passphrase_and_overwrite_protection(cx: &mut TestAppC
             v.status()
         );
         assert_eq!(v.rows().len(), 2);
-        assert!(!v.knowledge().is_scanned());
+        // Install states are matched by name, so a restore needs no rescan.
+        assert!(v.knowledge().is_known());
+        assert!(!v.is_scanning());
     });
     assert!(harness.db_path.with_file_name("fonts.db.bak").exists());
+    harness.workers.shutdown();
+}
+
+#[gpui_kit::test]
+fn the_system_fonts_are_scanned_on_open_and_on_refresh(cx: &mut TestAppContext) {
+    let (harness, view, cx) = open(cx);
+    // The scan reads the real system font folders, so only its outcome, not
+    // what it found, is checked.
+    view.read_with(cx, |v, _| {
+        assert!(v.knowledge().is_known(), "{:?}", v.knowledge());
+        // The scan never writes the status line.
+        assert_eq!(
+            v.status(),
+            "Library refreshed. Select a font to preview it."
+        );
+    });
+
+    import(cx, &view, &[fixture("go-regular-bold.ttc")]);
+    view.read_with(cx, |v, _| {
+        // Imported after the scan, yet every face has a known state.
+        assert!(
+            v.rows()
+                .iter()
+                .all(|r| v.knowledge().state(r) != InstallState::Unknown)
+        );
+    });
+    // Known states unlock the install-state filter.
+    view.update(cx, |v, cx| v.set_scope(Scope::NotInstalled, cx));
+    view.read_with(cx, |v, _| {
+        assert!(
+            v.families()
+                .iter()
+                .flat_map(|f| &f.faces)
+                .all(|r| { v.knowledge().state(r) == InstallState::NotInstalled })
+        );
+    });
+
+    view.update_in(cx, |v, window, cx| v.reload(window, cx));
+    view.read_with(cx, |v, _| assert!(v.is_scanning()));
+    idle_and_scanned(cx, &view);
+    view.read_with(cx, |v, _| assert!(v.knowledge().is_known()));
     harness.workers.shutdown();
 }

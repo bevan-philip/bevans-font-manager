@@ -34,7 +34,7 @@ use gpui_kit::*;
 use crate::appearance::{self, Appearance};
 use crate::model::{
     self, Badge, EmptyState, Family, FamilyKey, ImportSummary, Knowledge, ListItem, SamplePreset,
-    Scope, Selection, TreeMove,
+    ScanNote, ScanReport, Scope, Selection, TreeMove,
 };
 use crate::passphrase::{Confirmation, PassphraseForm, Submit};
 use crate::specimen::{self, FamilyLine, LoadedFonts, Specimen};
@@ -60,11 +60,20 @@ pub fn init(cx: &mut App) {
 }
 
 /// Whether a library operation is running. While one runs the action buttons
-/// and the scope selector are disabled.
+/// are disabled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Activity {
     Idle,
     Busy,
+}
+
+/// The background scan of the system fonts. It runs beside library
+/// operations, since it never touches the library. Starting a scan while one
+/// runs supersedes it: only the latest request's result is taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScanJob {
+    Idle,
+    Running { request: u64 },
 }
 
 /// The specimen and the faces it is of, so a selection whose faces have not
@@ -95,6 +104,8 @@ pub struct AppView {
     /// The list's rows, from `families` and `expanded`.
     items: Vec<ListItem>,
     knowledge: Knowledge,
+    scan: ScanJob,
+    next_scan: u64,
     scope: Scope,
     /// Always one of `items`, or `None` when the list is empty.
     selected: Option<Selection>,
@@ -168,7 +179,9 @@ impl AppView {
             families: Vec::new(),
             expanded: HashSet::new(),
             items: Vec::new(),
-            knowledge: Knowledge::default(),
+            knowledge: Knowledge::Checking,
+            scan: ScanJob::Idle,
+            next_scan: 0,
             scope: Scope::All,
             selected: None,
             empty: EmptyState::Loading,
@@ -190,6 +203,11 @@ impl AppView {
         };
         view.reload(window, cx);
         view
+    }
+
+    /// Whether a scan of the system fonts is running.
+    pub fn is_scanning(&self) -> bool {
+        matches!(self.scan, ScanJob::Running { .. })
     }
 
     fn busy(&self) -> bool {
@@ -342,12 +360,13 @@ impl AppView {
 
     fn set_rows(&mut self, rows: Vec<FontRow>, cx: &mut Context<Self>) {
         self.rows = rows;
-        self.knowledge = Knowledge::default();
         self.scope = Scope::All;
         self.apply_filter(cx);
     }
 
+    /// Reloads the library and rescans the system fonts.
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.scan(cx);
         self.run(
             "Loading library...",
             |library, _| {
@@ -427,15 +446,13 @@ impl AppView {
         }
     }
 
-    pub fn set_scope(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy() {
+    /// Filters by install state. Only All is offered until states are known.
+    pub fn set_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
+        if scope != Scope::All && !self.knowledge.is_known() {
             return;
         }
         self.scope = scope;
         self.apply_filter(cx);
-        if scope != Scope::All && !self.knowledge.is_scanned() {
-            self.scan(window, cx);
-        }
     }
 
     fn clear_selection(&mut self) {
@@ -659,31 +676,44 @@ impl AppView {
     // Installed state and install
     // ------------------------------------------------------------------
 
-    fn scan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.run(
-            "Scanning system fonts...",
-            |library, cancel| -> Result<_, String> {
-                let rows = library
-                    .with(|db| library::list_fonts(db.conn()))
-                    .map_err(|e| e.to_string())?
-                    .map_err(|e| e.to_string())?;
-                let locations = sysfonts::discover_locations().map_err(|e| e.to_string())?;
-                let scan = sysfonts::scan(&locations, cancel).map_err(|e| e.to_string())?;
-                let states = sysfonts::match_installed(&rows, &scan.installed_set());
-                Ok((states, model::file_failures(&scan.file_errors)))
-            },
-            |this, result, window, cx| match result {
-                Ok((states, failures)) => {
-                    this.status = model::scan_status(states.len(), failures.len()).into();
-                    this.knowledge = Knowledge::Scanned(states);
-                    this.apply_filter(cx);
-                    this.show_failures(&failures, window, cx);
+    /// Scans the system fonts in the background and takes in the result,
+    /// unless a later scan has started since.
+    fn scan(&mut self, cx: &mut Context<Self>) {
+        if self.workers.cancel_token().is_cancelled() {
+            return;
+        }
+        self.next_scan += 1;
+        let request = self.next_scan;
+        self.scan = ScanJob::Running { request };
+        cx.notify();
+        let result = self.workers.spawn(scan_system);
+        let cancel = self.workers.cancel_token().clone();
+        cx.spawn(async move |this, cx| {
+            let result = result.await;
+            if cancel.is_cancelled() {
+                return;
+            }
+            this.update(cx, |view, cx| {
+                if view.scan != (ScanJob::Running { request }) {
+                    return;
                 }
-                Err(e) => this.fail(e, window, cx),
-            },
-            window,
-            cx,
-        );
+                view.scan = ScanJob::Idle;
+                let result = result
+                    .map_err(|_| "the scan stopped unexpectedly".to_string())
+                    .and_then(|scan| scan);
+                view.knowledge = std::mem::take(&mut view.knowledge).after_scan(result);
+                view.apply_filter(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Lists the system font files the last scan could not read.
+    fn show_unreadable(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Knowledge::Known(report) = &self.knowledge {
+            self.show_failures(&report.unreadable, window, cx);
+        }
     }
 
     fn confirm(
@@ -792,21 +822,27 @@ impl AppView {
                     .map_err(|e| e.to_string())?
                     .map_err(|e| e.to_string())
             },
-            |this, result, window, cx| match result {
-                Ok(result) => {
-                    this.knowledge.mark_installed(
-                        result
+            |this, result, window, cx| {
+                match result {
+                    Ok(result) => {
+                        let done: HashSet<FontId> = result
                             .installed
                             .iter()
                             .chain(&result.already_installed)
-                            .copied(),
-                    );
-                    let (failures, status) = model::install_report(&result);
-                    this.apply_filter(cx);
-                    this.status = status.into();
-                    this.show_failures(&failures, window, cx);
+                            .copied()
+                            .collect();
+                        this.knowledge.mark_installed(
+                            this.rows.iter().filter(|row| done.contains(&row.font_id)),
+                        );
+                        let (failures, status) = model::install_report(&result);
+                        this.apply_filter(cx);
+                        this.status = status.into();
+                        this.show_failures(&failures, window, cx);
+                    }
+                    Err(e) => this.fail(e, window, cx),
                 }
-                Err(e) => this.fail(e, window, cx),
+                // Even a failed install may have written some files.
+                this.scan(cx);
             },
             window,
             cx,
@@ -1237,15 +1273,6 @@ impl AppView {
                             }),
                     )
                     .child(
-                        Button::new("check-installed")
-                            .small()
-                            .icon(IconName::CheckCheck)
-                            .label("Check installed")
-                            .tooltip("Scan the system fonts to see which faces are installed")
-                            .disabled(busy)
-                            .on_click(cx.listener(|t, _, w, cx| t.scan(w, cx))),
-                    )
-                    .child(
                         Button::new("backup")
                             .small()
                             .icon(IconName::DatabaseBackup)
@@ -1277,7 +1304,7 @@ impl AppView {
                             .small()
                             .ghost()
                             .icon(IconName::RefreshCw)
-                            .tooltip("Reload the library")
+                            .tooltip("Reload the library and recheck installed fonts")
                             .disabled(busy)
                             .on_click(cx.listener(|t, _, w, cx| t.reload(w, cx))),
                     )
@@ -1300,12 +1327,13 @@ impl AppView {
     fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let counts = model::scope_counts(&self.rows, &self.knowledge);
-        let scanned = self.knowledge.is_scanned();
+        let known = self.knowledge.is_known();
         let scope_buttons = Scope::ALL.into_iter().zip(counts).map(|(scope, count)| {
             Button::new(SharedString::from(format!("scope-{}", scope.label())))
-                .label(model::scope_label(scope, count, scanned))
+                .label(model::scope_label(scope, count, known))
                 .small()
                 .selected(self.scope == scope)
+                .disabled(scope != Scope::All && !known)
         });
         let list: AnyElement = if self.items.is_empty() {
             v_flex()
@@ -1355,13 +1383,12 @@ impl AppView {
                     .child(
                         ButtonGroup::new("scope")
                             .outline()
-                            .disabled(self.busy())
                             .children(scope_buttons)
-                            .on_click(cx.listener(|this, selected: &Vec<usize>, window, cx| {
+                            .on_click(cx.listener(|this, selected: &Vec<usize>, _, cx| {
                                 if let Some(scope) =
                                     selected.first().and_then(|ix| Scope::ALL.get(*ix))
                                 {
-                                    this.set_scope(*scope, window, cx);
+                                    this.set_scope(*scope, cx);
                                 }
                             })),
                     )
@@ -1439,7 +1466,7 @@ impl AppView {
                             (
                                 row.subfamily_name.clone(),
                                 model::face_detail(row),
-                                self.knowledge.state(row.font_id).badge(),
+                                self.knowledge.state(row).badge(),
                                 // Lines the face up under its family's name.
                                 div().w(px(24.)).flex_shrink_0().into_any_element(),
                             )
@@ -1814,6 +1841,7 @@ impl AppView {
     }
 
     fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let scan_note = self.render_scan_note(cx);
         let theme = cx.theme();
         let path: SharedString = std::path::absolute(self.library.path())
             .unwrap_or_else(|_| self.library.path().to_path_buf())
@@ -1845,6 +1873,7 @@ impl AppView {
                             .child(self.status.clone()),
                     ),
             )
+            .children(scan_note)
             .child(
                 h_flex()
                     .id("library-path")
@@ -1863,6 +1892,37 @@ impl AppView {
                     )
                     .tooltip(move |window, cx| Tooltip::new(path.clone()).build(window, cx)),
             )
+    }
+
+    /// The scan's progress or trouble, beside the library path.
+    fn render_scan_note(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let note = ScanNote::of(&self.knowledge, self.is_scanning())?;
+        let theme = cx.theme();
+        let lead = match note {
+            ScanNote::Checking => Spinner::new().xsmall().into_any_element(),
+            ScanNote::Unreadable(_) | ScanNote::Failed(_) => Icon::new(IconName::TriangleAlert)
+                .xsmall()
+                .text_color(theme.warning)
+                .into_any_element(),
+        };
+        let tooltip: SharedString = note.tooltip().into();
+        Some(
+            h_flex()
+                .id("scan-note")
+                .flex_shrink_0()
+                .gap_1()
+                .items_center()
+                .text_color(theme.muted_foreground)
+                .child(lead)
+                .child(note.label())
+                .when(matches!(note, ScanNote::Unreadable(_)), |d| {
+                    d.cursor_pointer()
+                        .hover(|d| d.text_color(theme.foreground))
+                        .on_click(cx.listener(|t, _, w, cx| t.show_unreadable(w, cx)))
+                })
+                .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+                .into_any_element(),
+        )
     }
 
     /// Shown while files are dragged over the window. GPUI applies the
@@ -1963,6 +2023,16 @@ fn menu_item(
         .on_click(move |_, window, cx| {
             view.update(cx, |this, cx| action(this, window, cx)).ok();
         })
+}
+
+/// Scans the system font folders. Runs on a worker thread.
+fn scan_system(cancel: &CancelToken) -> Result<ScanReport, String> {
+    let locations = sysfonts::discover_locations().map_err(|e| e.to_string())?;
+    let scan = sysfonts::scan(&locations, cancel).map_err(|e| e.to_string())?;
+    Ok(ScanReport {
+        installed: scan.installed_set(),
+        unreadable: model::file_failures(&scan.file_errors),
+    })
 }
 
 /// Imports every path, as a folder or a file, then reloads the rows.
