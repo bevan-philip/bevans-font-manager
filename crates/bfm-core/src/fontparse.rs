@@ -89,6 +89,7 @@ pub struct CanonicalNames {
 pub struct ParsedFace {
     pub collection_index: u32,
     pub names: CanonicalNames,
+    pub style: FaceStyle,
     /// Every decoded record, with exact duplicates removed.
     pub raw_names: Vec<RawName>,
 }
@@ -147,6 +148,7 @@ fn parse_face(data: &[u8], index: u32, offset: u32) -> Result<ParsedFace, ParseE
     Ok(ParsedFace {
         collection_index: index,
         names,
+        style: face_style_at(data, index),
         raw_names: dedupe(raw_names),
     })
 }
@@ -373,27 +375,42 @@ impl FaceKey {
     }
 }
 
-/// The weight and slant a face declares, used to request exactly that face
-/// from the text system.
+/// The weight, width and slant a face declares. The text system is asked
+/// for a face by weight and slant; the library orders a family's faces by
+/// width, then weight, then slant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FaceStyle {
+    /// `OS/2.usWeightClass`, 1 to 1000.
     pub weight: u16,
+    /// `OS/2.usWidthClass`, 1 (ultra-condensed) to 9 (ultra-expanded).
+    pub width: u16,
     pub italic: bool,
+}
+
+impl FaceStyle {
+    pub const NORMAL_WIDTH: u16 = 5;
 }
 
 impl Default for FaceStyle {
     fn default() -> Self {
         Self {
             weight: 400,
+            width: Self::NORMAL_WIDTH,
             italic: false,
         }
     }
 }
 
-/// Reads `OS/2.usWeightClass` and `fsSelection` bit 0 of a standalone face.
-/// A face without a readable `OS/2` table is treated as regular weight.
+/// The style of a standalone face. See [`face_style_at`].
 pub fn face_style(face: &[u8]) -> FaceStyle {
-    let Ok(font) = FontRef::new(face) else {
+    face_style_at(face, 0)
+}
+
+/// Reads `OS/2.usWeightClass`, `usWidthClass` and `fsSelection` bit 0 of face
+/// `index` of a file or collection. A face without a readable `OS/2` table is
+/// regular weight, normal width and upright; out-of-range values are clamped.
+pub fn face_style_at(data: &[u8], index: u32) -> FaceStyle {
+    let Ok(font) = FontRef::from_index(data, index) else {
         return FaceStyle::default();
     };
     match font.os2() {
@@ -401,6 +418,10 @@ pub fn face_style(face: &[u8]) -> FaceStyle {
             weight: match os2.us_weight_class() {
                 0 => 400,
                 weight => weight.clamp(1, 1000),
+            },
+            width: match os2.us_width_class() {
+                0 => FaceStyle::NORMAL_WIDTH,
+                width => width.clamp(1, 9),
             },
             italic: os2.fs_selection().contains(SelectionFlags::ITALIC),
         },

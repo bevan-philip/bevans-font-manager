@@ -242,6 +242,7 @@ mod tests {
             font_file_id: FontFileId(file),
             format: FontFormat::Ttf,
             collection_index: 0,
+            style: Default::default(),
         }
     }
 

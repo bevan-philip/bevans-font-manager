@@ -34,7 +34,7 @@ fn ttf_otf_and_ttc_store_files_and_faces() {
         .iter()
         .map(|r| (r.subfamily_name.as_str(), r.collection_index))
         .collect();
-    assert_eq!(indexes, [("Bold", 1), ("Regular", 0)]);
+    assert_eq!(indexes, [("Regular", 0), ("Bold", 1)]);
 }
 
 #[test]
@@ -218,7 +218,7 @@ fn delete_removes_file_faces_and_names_and_records_missing_ids() {
 }
 
 #[test]
-fn list_rows_follow_list_fonts_order() {
+fn list_rows_are_by_family_then_by_weight() {
     let mut lib = TestLibrary::new();
     library::import_file(
         lib.db.conn_mut(),
@@ -231,5 +231,5 @@ fn list_rows_follow_list_fonts_order() {
         .iter()
         .map(|r| format!("{} {}", r.family_name, r.subfamily_name))
         .collect();
-    assert_eq!(names, ["Foo Black", "Go Bold", "Go Regular"]);
+    assert_eq!(names, ["Foo Black", "Go Regular", "Go Bold"]);
 }

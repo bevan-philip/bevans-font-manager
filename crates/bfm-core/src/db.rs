@@ -8,15 +8,32 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction};
 use thiserror::Error;
+
+use crate::fontparse;
 
 /// The default library, relative to the working directory.
 pub const DEFAULT_PATH: &str = "./fonts.db";
 
+/// One schema change. Most are plain SQL; one that must derive values from
+/// the stored font files runs SQL and then a Rust step in the same
+/// transaction.
+#[derive(Clone, Copy)]
+enum Migration {
+    Sql(&'static str),
+    SqlThenBackfill(&'static str, fn(&Transaction<'_>) -> rusqlite::Result<()>),
+}
+
 /// Every migration, in order. Migration `n` (from 1) takes the schema from
 /// version `n - 1` to `n`.
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_initial.sql")];
+const MIGRATIONS: &[Migration] = &[
+    Migration::Sql(include_str!("../migrations/0001_initial.sql")),
+    Migration::SqlThenBackfill(
+        include_str!("../migrations/0002_face_styles.sql"),
+        backfill_face_styles,
+    ),
+];
 
 #[derive(Debug, Error)]
 pub enum DbError {
@@ -97,7 +114,7 @@ impl Database {
 
 /// The migrations still to apply to a database at schema `version`, with the
 /// version each one leaves it at. Pure.
-fn pending(version: i64) -> Result<impl Iterator<Item = (i64, &'static str)>, DbError> {
+fn pending(version: i64) -> Result<impl Iterator<Item = (i64, Migration)>, DbError> {
     let applied = usize::try_from(version)
         .ok()
         .filter(|&n| n <= MIGRATIONS.len())
@@ -110,9 +127,15 @@ fn pending(version: i64) -> Result<impl Iterator<Item = (i64, &'static str)>, Db
 fn migrate(conn: &mut Connection) -> Result<bool, DbError> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     let mut migrated = false;
-    for (version, sql) in pending(version)? {
+    for (version, migration) in pending(version)? {
         let tx = conn.transaction()?;
-        tx.execute_batch(sql)?;
+        match migration {
+            Migration::Sql(sql) => tx.execute_batch(sql)?,
+            Migration::SqlThenBackfill(sql, backfill) => {
+                tx.execute_batch(sql)?;
+                backfill(&tx)?;
+            }
+        }
         tx.pragma_update(None, "user_version", version)?;
         tx.commit()?;
         migrated = true;
@@ -120,17 +143,41 @@ fn migrate(conn: &mut Connection) -> Result<bool, DbError> {
     Ok(migrated)
 }
 
+/// Sets every face's style from its stored file, one file's bytes at a time.
+fn backfill_face_styles(tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    let files: Vec<i64> = tx
+        .prepare("SELECT id FROM font_files ORDER BY id")?
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut faces = tx.prepare(sql::LIST_FONT_FILE_FACES_BY_FILE_ID)?;
+    let mut update = tx.prepare(sql::SET_FONT_STYLE)?;
+    for file in files {
+        let data: Vec<u8> = tx.query_row(sql::GET_FONT_FILE_DATA, [file], |row| row.get(0))?;
+        let file_faces: Vec<(i64, u32)> = faces
+            .query_map([file], |row| Ok((row.get(1)?, row.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        for (font, index) in file_faces {
+            let style = fontparse::face_style_at(&data, index);
+            update.execute((style.weight, style.width, style.italic, font))?;
+        }
+    }
+    Ok(())
+}
+
 /// The SQL of every query. Kept in one place so the lazy-BLOB test can
 /// check that no list or search query selects `font_files.data`.
 pub mod sql {
+    /// Families in name order; within one, faces by width, weight, then
+    /// upright before italic.
     pub const LIST_FONTS: &str = "
         SELECT fonts.id, fonts.family_name, fonts.subfamily_name, fonts.full_name,
                fonts.postscript_name, font_files.id, font_files.format,
-               font_file_faces.collection_index
+               font_file_faces.collection_index, fonts.weight, fonts.width, fonts.italic
         FROM fonts
         JOIN font_file_faces ON font_file_faces.font_id = fonts.id
         JOIN font_files ON font_files.id = font_file_faces.font_file_id
-        ORDER BY fonts.normalized_family_name, fonts.normalized_subfamily_name, fonts.id";
+        ORDER BY fonts.normalized_family_name, fonts.width, fonts.weight, fonts.italic,
+                 fonts.normalized_subfamily_name, fonts.id";
 
     pub const GET_FONT_FILE: &str = "
         SELECT id, sha256, original_filename, format, byte_size, face_count, imported_at
@@ -154,8 +201,13 @@ pub mod sql {
         INSERT INTO fonts (family_name, subfamily_name, full_name, postscript_name,
                            normalized_family_name, normalized_subfamily_name,
                            normalized_full_name, normalized_postscript_name,
-                           version, manufacturer, designer, license, description)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) RETURNING id";
+                           version, manufacturer, designer, license, description,
+                           weight, width, italic)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+        RETURNING id";
+
+    pub const SET_FONT_STYLE: &str =
+        "UPDATE fonts SET weight = ?1, width = ?2, italic = ?3 WHERE id = ?4";
 
     pub const CREATE_FONT_FILE_FACE: &str = "
         INSERT INTO font_file_faces (font_file_id, font_id, collection_index) VALUES (?1, ?2, ?3)";
@@ -228,7 +280,10 @@ mod tests {
             tables,
             ["font_file_faces", "font_files", "font_names", "fonts"]
         );
-        assert_eq!(user_version(opened.database.conn()), 1);
+        assert_eq!(
+            user_version(opened.database.conn()),
+            MIGRATIONS.len() as i64
+        );
         opened.database.close().unwrap();
 
         let reopened = open(&path).unwrap();
@@ -282,9 +337,10 @@ mod tests {
     #[test]
     fn pending_migrations_follow_the_recorded_version() {
         let versions = |v| pending(v).map(|p| p.map(|(n, _)| n).collect::<Vec<_>>());
-        assert_eq!(versions(0).unwrap(), [1]);
-        assert_eq!(versions(1).unwrap(), [] as [i64; 0]);
-        assert!(matches!(versions(2), Err(DbError::UnknownVersion(2))));
+        assert_eq!(versions(0).unwrap(), [1, 2]);
+        assert_eq!(versions(1).unwrap(), [2]);
+        assert_eq!(versions(2).unwrap(), [] as [i64; 0]);
+        assert!(matches!(versions(3), Err(DbError::UnknownVersion(3))));
         assert!(matches!(versions(-1), Err(DbError::UnknownVersion(-1))));
     }
 

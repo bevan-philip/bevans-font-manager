@@ -10,6 +10,7 @@ use bfm_core::SecretString;
 use bfm_core::db;
 use bfm_desktop::app::{self, AppView};
 use bfm_desktop::appearance::{self, Appearance};
+use bfm_desktop::model::Selection;
 use bfm_desktop::specimen::Specimen;
 use bfm_desktop::worker::{Library, Workers};
 use gpui_kit::component::{ActiveTheme as _, Root};
@@ -80,6 +81,17 @@ fn open(cx: &mut TestAppContext) -> (Harness, Entity<AppView>, &mut VisualTestCo
     )
 }
 
+/// The faces the search and scope keep, across all families.
+fn visible_faces(view: &AppView) -> usize {
+    view.families().iter().map(|f| f.faces.len()).sum()
+}
+
+fn specimen_settled(cx: &mut VisualTestContext, view: &Entity<AppView>) {
+    settle(cx, |cx| {
+        view.read_with(cx, |v, _| !matches!(v.specimen(), Specimen::Loading { .. }))
+    });
+}
+
 fn import(cx: &mut VisualTestContext, view: &Entity<AppView>, paths: &[PathBuf]) {
     let paths = paths.to_vec();
     view.update_in(cx, |v, window, cx| v.import_paths(paths, window, cx));
@@ -91,7 +103,7 @@ fn an_empty_library_then_imports_select_and_search(cx: &mut TestAppContext) {
     let (harness, view, cx) = open(cx);
     view.read_with(cx, |v, _| {
         assert!(v.rows().is_empty());
-        assert!(v.selected().is_none());
+        assert!(v.selection().is_none());
         assert_eq!(
             v.status(),
             "Library refreshed. Select a font to preview it."
@@ -112,44 +124,76 @@ fn an_empty_library_then_imports_select_and_search(cx: &mut TestAppContext) {
             "Imported 2 files; skipped 0 duplicates; 0 errors."
         );
         assert_eq!(v.rows().len(), 3);
-        // The first visible row is selected and its specimen starts loading.
-        assert_eq!(v.selected().map(|r| r.family_name.as_str()), Some("Foo"));
+        // Two families, collapsed; the first is selected.
+        let names: Vec<_> = v.families().iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["Foo", "Go"]);
+        assert_eq!(v.items().len(), 2);
+        assert_eq!(v.selected_family().map(|f| f.name.as_str()), Some("Foo"));
+        assert!(v.selected_face().is_none());
         assert!(!matches!(v.specimen(), Specimen::None));
     });
 
-    // Selecting a collection face loads that face.
+    // A family's specimen has a line for each face, regular before bold.
     view.update(cx, |v, cx| v.select_index(1, cx));
-    settle(cx, |cx| {
-        view.read_with(cx, |v, _| !matches!(v.specimen(), Specimen::Loading { .. }))
-    });
+    specimen_settled(cx, &view);
     view.read_with(cx, |v, _| {
-        let selected = v.selected().unwrap();
+        let Specimen::Family(lines) = v.specimen() else {
+            panic!("expected a family specimen");
+        };
+        let styles: Vec<_> = lines.iter().map(|l| l.style_name.as_str()).collect();
+        assert_eq!(styles, ["Regular", "Bold"]);
+        assert!(lines.iter().all(|l| l.font.is_ok()));
+    });
+
+    // Expanding Go lists its faces; selecting a collection face loads it.
+    let go = view.read_with(cx, |v, _| v.families()[1].key.clone());
+    view.update(cx, |v, cx| v.toggle_family(go.clone(), cx));
+    view.read_with(cx, |v, _| assert_eq!(v.items().len(), 4));
+    view.update(cx, |v, cx| v.select_index(3, cx));
+    specimen_settled(cx, &view);
+    view.read_with(cx, |v, _| {
+        let selected = v.selected_face().unwrap();
         assert_eq!(
             (selected.subfamily_name.as_str(), selected.collection_index),
             ("Bold", 1)
         );
+        match v.specimen() {
+            Specimen::Ready(_) => {}
+            Specimen::Unavailable(e) => panic!("unavailable: {e}"),
+            _ => panic!("not ready"),
+        }
     });
 
     // The typographic fixture keeps Go Regular's full name, so it matches too.
     view.update_in(cx, |v, window, cx| v.set_query("  GO reg ", window, cx));
     view.read_with(cx, |v, _| {
-        assert_eq!(v.visible().len(), 2);
-        // The selection (Go Bold) is no longer visible: the first row is.
-        assert_eq!(v.selected().unwrap().family_name, "Foo");
+        assert_eq!(visible_faces(v), 2);
+        // Go Bold is no longer listed, so its family is selected.
+        assert_eq!(v.selection(), Some(&Selection::Family(go.clone())));
     });
     view.update_in(cx, |v, window, cx| v.set_query("go bold", window, cx));
     view.read_with(cx, |v, _| {
-        assert_eq!(v.visible().len(), 1);
-        assert_eq!(v.selected().unwrap().subfamily_name, "Bold");
+        assert_eq!(visible_faces(v), 1);
+        assert_eq!(v.selected_family().unwrap().faces[0].subfamily_name, "Bold");
     });
     view.update_in(cx, |v, window, cx| v.set_query("ttc", window, cx));
-    view.read_with(cx, |v, _| assert_eq!(v.visible().len(), 2));
+    view.read_with(cx, |v, _| assert_eq!(visible_faces(v), 2));
+
+    // Collapsing the family of a selected face selects the family.
+    view.update(cx, |v, cx| v.select_index(2, cx));
+    view.read_with(cx, |v, _| assert!(v.selected_face().is_some()));
+    view.update(cx, |v, cx| v.toggle_family(go.clone(), cx));
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.items().len(), 1);
+        assert_eq!(v.selection(), Some(&Selection::Family(go.clone())));
+    });
+
     view.update_in(cx, |v, window, cx| {
         v.set_query("nothing like this", window, cx)
     });
     view.read_with(cx, |v, _| {
-        assert!(v.visible().is_empty());
-        assert!(v.selected().is_none());
+        assert!(v.families().is_empty());
+        assert!(v.selection().is_none());
     });
     harness.workers.shutdown();
 }
@@ -218,7 +262,7 @@ fn delete_removes_the_file(cx: &mut TestAppContext) {
             .unwrap()
             .font_file_id
     });
-    view.update_in(cx, |v, window, cx| v.delete_file(file, window, cx));
+    view.update_in(cx, |v, window, cx| v.delete_files(vec![file], window, cx));
     idle(cx, &view);
     view.read_with(cx, |v, _| {
         assert_eq!(v.rows().len(), 1);

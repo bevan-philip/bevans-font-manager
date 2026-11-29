@@ -1,12 +1,13 @@
 //! The desktop app's pure state and decisions: what is installed, which rows
-//! are visible, and the text the app shows. Nothing here touches GPUI, the
-//! database or the file system.
+//! are visible, how they group into families, and the text the app shows.
+//! Nothing here touches GPUI, the database or the file system.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-use bfm_core::FontId;
+use bfm_core::fontparse::normalize_comparison;
 use bfm_core::install::InstallResult;
 use bfm_core::library::{FileError, FontRow};
+use bfm_core::{FontFileId, FontId};
 
 /// Which rows the list shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,14 +61,45 @@ impl InstallState {
 pub enum Badge {
     Installed,
     NotInstalled,
+    /// Some of a family's faces are installed.
+    Partial {
+        installed: usize,
+        total: usize,
+    },
 }
 
 impl Badge {
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            Badge::Installed => "Installed",
-            Badge::NotInstalled => "Not installed",
+            Badge::Installed => "Installed".into(),
+            Badge::NotInstalled => "Not installed".into(),
+            Badge::Partial { installed, total } => format!("{installed} of {total} installed"),
         }
+    }
+}
+
+/// A family row's badge, from its faces' states: installed when every face
+/// is, not installed when every face is known not to be, partial when some
+/// are. Otherwise (nothing installed, something unchecked) there is none.
+pub fn family_badge(faces: &[FontRow], knowledge: &Knowledge) -> Option<Badge> {
+    let total = faces.len();
+    let count = |state| {
+        faces
+            .iter()
+            .filter(|f| knowledge.state(f.font_id) == state)
+            .count()
+    };
+    let installed = count(InstallState::Installed);
+    if total == 0 {
+        None
+    } else if installed == total {
+        Some(Badge::Installed)
+    } else if installed > 0 {
+        Some(Badge::Partial { installed, total })
+    } else if count(InstallState::NotInstalled) == total {
+        Some(Badge::NotInstalled)
+    } else {
+        None
     }
 }
 
@@ -176,12 +208,183 @@ pub fn scope_label(scope: Scope, count: usize, scanned: bool) -> String {
     }
 }
 
-/// After re-filtering: keep the selection if it is still visible, otherwise
-/// select the first visible row.
-pub fn reselect(visible: &[FontRow], previous: Option<FontId>) -> Option<usize> {
+/// The identity of a family: its normalised typographic family name, so
+/// "Inter" and "inter" are one family, as they are in a face key.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FamilyKey(String);
+
+impl FamilyKey {
+    pub fn of(row: &FontRow) -> Self {
+        Self(normalize_comparison(&row.family_name))
+    }
+}
+
+/// The listed faces of one family, in library order (by width, weight, then
+/// upright before italic). Never empty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Family {
+    pub key: FamilyKey,
+    /// The family name as its first face spells it.
+    pub name: String,
+    pub faces: Vec<FontRow>,
+}
+
+impl Family {
+    pub fn face_ids(&self) -> Vec<FontId> {
+        self.faces.iter().map(|f| f.font_id).collect()
+    }
+
+    /// The files holding these faces, each once, in ID order.
+    pub fn files(&self) -> Vec<FontFileId> {
+        self.faces
+            .iter()
+            .map(|f| f.font_file_id)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+}
+
+/// Groups rows into families in the order each family first appears; each
+/// family keeps its faces in row order.
+pub fn group_families(rows: Vec<FontRow>) -> Vec<Family> {
+    let mut index: HashMap<FamilyKey, usize> = HashMap::new();
+    let mut families: Vec<Family> = Vec::new();
+    for row in rows {
+        let key = FamilyKey::of(&row);
+        match index.get(&key) {
+            Some(&ix) => families[ix].faces.push(row),
+            None => {
+                index.insert(key.clone(), families.len());
+                families.push(Family {
+                    key,
+                    name: row.family_name.clone(),
+                    faces: vec![row],
+                });
+            }
+        }
+    }
+    families
+}
+
+/// One row of the list: a family, or a face of an expanded family. The
+/// indices are into the families the items were built from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListItem {
+    Family(usize),
+    Face { family: usize, face: usize },
+}
+
+/// The list's rows: every family, each followed by its faces when expanded.
+pub fn list_items(families: &[Family], expanded: &HashSet<FamilyKey>) -> Vec<ListItem> {
+    families
+        .iter()
+        .enumerate()
+        .flat_map(|(ix, family)| {
+            let faces = if expanded.contains(&family.key) {
+                family.faces.len()
+            } else {
+                0
+            };
+            std::iter::once(ListItem::Family(ix))
+                .chain((0..faces).map(move |face| ListItem::Face { family: ix, face }))
+        })
+        .collect()
+}
+
+/// What is selected: a whole family, or one face of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Selection {
+    Family(FamilyKey),
+    Face { family: FamilyKey, font: FontId },
+}
+
+impl Selection {
+    pub fn family(&self) -> &FamilyKey {
+        match self {
+            Selection::Family(key) | Selection::Face { family: key, .. } => key,
+        }
+    }
+
+    /// The selection a list item stands for.
+    pub fn of(families: &[Family], item: ListItem) -> Self {
+        match item {
+            ListItem::Family(ix) => Selection::Family(families[ix].key.clone()),
+            ListItem::Face { family, face } => Selection::Face {
+                family: families[family].key.clone(),
+                font: families[family].faces[face].font_id,
+            },
+        }
+    }
+}
+
+/// The item showing `selection`, if it is listed.
+pub fn position(families: &[Family], items: &[ListItem], selection: &Selection) -> Option<usize> {
+    items
+        .iter()
+        .position(|&item| Selection::of(families, item) == *selection)
+}
+
+/// After the list changes: keep the selection if it is still listed, else
+/// select its family if that is (the face was collapsed or filtered away),
+/// else the first row.
+pub fn reselect(
+    families: &[Family],
+    items: &[ListItem],
+    previous: Option<&Selection>,
+) -> Option<usize> {
     previous
-        .and_then(|id| visible.iter().position(|row| row.font_id == id))
-        .or_else(|| (!visible.is_empty()).then_some(0))
+        .and_then(|selection| {
+            position(families, items, selection).or_else(|| {
+                let family = Selection::Family(selection.family().clone());
+                position(families, items, &family)
+            })
+        })
+        .or_else(|| (!items.is_empty()).then_some(0))
+}
+
+/// What the right or left arrow key does to the list, as in a file tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TreeMove {
+    Expand(FamilyKey),
+    Collapse(FamilyKey),
+    Select(usize),
+    Nothing,
+}
+
+/// Right: expands a collapsed family, or steps into an expanded one.
+pub fn tree_right(
+    families: &[Family],
+    items: &[ListItem],
+    expanded: &HashSet<FamilyKey>,
+    current: usize,
+) -> TreeMove {
+    match items.get(current) {
+        Some(&ListItem::Family(ix)) if !expanded.contains(&families[ix].key) => {
+            TreeMove::Expand(families[ix].key.clone())
+        }
+        Some(ListItem::Family(_)) => TreeMove::Select(current + 1),
+        Some(ListItem::Face { .. }) | None => TreeMove::Nothing,
+    }
+}
+
+/// Left: collapses an expanded family, or steps out of a face to its family.
+pub fn tree_left(
+    families: &[Family],
+    items: &[ListItem],
+    expanded: &HashSet<FamilyKey>,
+    current: usize,
+) -> TreeMove {
+    match items.get(current) {
+        Some(&ListItem::Family(ix)) if expanded.contains(&families[ix].key) => {
+            TreeMove::Collapse(families[ix].key.clone())
+        }
+        Some(&ListItem::Face { family, .. }) => items
+            .iter()
+            .position(|&item| item == ListItem::Family(family))
+            .map_or(TreeMove::Nothing, TreeMove::Select),
+        Some(ListItem::Family(_)) | None => TreeMove::Nothing,
+    }
 }
 
 /// What the right-hand side shows when no face is selected.
@@ -226,17 +429,45 @@ impl EmptyState {
     }
 }
 
-pub fn count_label(visible: usize, total: usize) -> String {
-    format!("{visible} of {total} font faces")
+fn plural(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
 }
 
-/// `Subfamily · FORMAT`. The install state is a separate badge.
-pub fn row_detail(row: &FontRow) -> String {
+pub fn count_label(families: &[Family], total: usize) -> String {
+    let faces: usize = families.iter().map(|f| f.faces.len()).sum();
     format!(
-        "{}  ·  {}",
-        row.subfamily_name,
-        row.format.as_str().to_uppercase()
+        "{}  ·  {faces} of {total} font faces",
+        plural(families.len(), "family", "families")
     )
+}
+
+/// A family row's second line: how many of its faces are listed.
+pub fn family_detail(family: &Family) -> String {
+    plural(family.faces.len(), "style", "styles")
+}
+
+/// A face row's second line: `FORMAT · PostScript name`. The install state is
+/// a separate badge.
+pub fn face_detail(row: &FontRow) -> String {
+    let format = row.format.as_str().to_uppercase();
+    match &row.postscript_name {
+        Some(name) => format!("{format}  ·  {name}"),
+        None => format,
+    }
+}
+
+/// The facts the family preview shows as tags: styles, formats and files.
+pub fn family_tags(family: &Family) -> Vec<String> {
+    let formats: BTreeSet<String> = family
+        .faces
+        .iter()
+        .map(|f| f.format.as_str().to_uppercase())
+        .collect();
+    vec![
+        family_detail(family),
+        formats.into_iter().collect::<Vec<_>>().join(", "),
+        plural(family.files().len(), "file", "files"),
+    ]
 }
 
 /// The facts the preview shows as tags: PostScript name (when present),
@@ -308,8 +539,38 @@ $ € £ ¥ ¢ # & @ § ¶
 /// Size shortcuts beside the size slider, in pixels.
 pub const QUICK_SIZES: [f32; 3] = [24., 48., 72.];
 
-pub fn faces_in_file(rows: &[FontRow], file: bfm_core::FontFileId) -> usize {
-    rows.iter().filter(|row| row.font_file_id == file).count()
+pub fn faces_in_files(rows: &[FontRow], files: &[FontFileId]) -> usize {
+    rows.iter()
+        .filter(|row| files.contains(&row.font_file_id))
+        .count()
+}
+
+/// Confirms deleting a family's files. A collection can hold faces of other
+/// families, which go too, so the message says when they do.
+pub fn delete_family_message(family: &Family, rows: &[FontRow]) -> String {
+    let files = family.files();
+    let all = faces_in_files(rows, &files);
+    let listed = family.faces.len();
+    let others = if all > listed {
+        format!(" Those files hold {all} faces in all, including other families.")
+    } else {
+        String::new()
+    };
+    format!(
+        "Remove the {} holding the {} of {} from the library?{others} \
+         This cannot be undone. Installed system fonts remain installed.",
+        plural(files.len(), "file", "files"),
+        plural(listed, "listed face", "listed faces"),
+        family.name,
+    )
+}
+
+pub fn delete_status(files: usize) -> String {
+    if files == 1 {
+        "Font file removed from the library.".into()
+    } else {
+        format!("{files} font files removed from the library.")
+    }
 }
 
 /// The outcome of importing a batch of dropped or picked paths.
@@ -421,7 +682,6 @@ pub fn passphrase_problem(first: &str, repeat: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bfm_core::FontFileId;
     use bfm_core::fontparse::FontFormat;
 
     fn row(id: i64, family: &str, subfamily: &str, format: FontFormat) -> FontRow {
@@ -434,6 +694,7 @@ mod tests {
             font_file_id: FontFileId(id),
             format,
             collection_index: 0,
+            style: Default::default(),
         }
     }
 
@@ -494,23 +755,162 @@ mod tests {
         assert_eq!(k.state(FontId(1)), InstallState::Installed);
     }
 
-    #[test]
-    fn reselect_keeps_a_visible_selection_or_takes_the_first() {
-        let visible = rows();
-        assert_eq!(reselect(&visible, Some(FontId(3))), Some(2));
-        assert_eq!(reselect(&visible, Some(FontId(9))), Some(0));
-        assert_eq!(reselect(&visible, None), Some(0));
-        assert_eq!(reselect(&[], Some(FontId(1))), None);
+    fn key(name: &str) -> FamilyKey {
+        FamilyKey(name.into())
+    }
+
+    fn expanded(names: &[&str]) -> HashSet<FamilyKey> {
+        names.iter().map(|n| key(n)).collect()
     }
 
     #[test]
-    fn labels_match_the_go_app() {
+    fn rows_group_into_families_by_normalised_name_in_row_order() {
+        let mut input = rows();
+        input.push(row(4, "go", "Italic", FontFormat::Ttf));
+        let families = group_families(input);
+        let shape: Vec<(&str, Vec<i64>)> = families
+            .iter()
+            .map(|f| (f.name.as_str(), ids(&f.faces)))
+            .collect();
+        assert_eq!(shape, [("Go", vec![1, 2, 4]), ("Inter", vec![3])]);
+        assert_eq!(families[0].key, key("go"));
+        assert!(group_families(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn only_expanded_families_list_their_faces() {
+        let families = group_families(rows());
+        assert_eq!(
+            list_items(&families, &HashSet::new()),
+            [ListItem::Family(0), ListItem::Family(1)]
+        );
+        assert_eq!(
+            list_items(&families, &expanded(&["go"])),
+            [
+                ListItem::Family(0),
+                ListItem::Face { family: 0, face: 0 },
+                ListItem::Face { family: 0, face: 1 },
+                ListItem::Family(1),
+            ]
+        );
+    }
+
+    #[test]
+    fn reselect_keeps_the_selection_falls_back_to_its_family_or_the_first_row() {
+        let families = group_families(rows());
+        let open = list_items(&families, &expanded(&["go"]));
+        let closed = list_items(&families, &HashSet::new());
+        let bold = Selection::Face {
+            family: key("go"),
+            font: FontId(2),
+        };
+        assert_eq!(reselect(&families, &open, Some(&bold)), Some(2));
+        // Collapsed: the face's family is selected instead.
+        assert_eq!(reselect(&families, &closed, Some(&bold)), Some(0));
+        let inter = Selection::Family(key("inter"));
+        assert_eq!(reselect(&families, &closed, Some(&inter)), Some(1));
+        let gone = Selection::Family(key("nope"));
+        assert_eq!(reselect(&families, &closed, Some(&gone)), Some(0));
+        assert_eq!(reselect(&families, &closed, None), Some(0));
+        assert_eq!(reselect(&[], &[], Some(&inter)), None);
+        assert_eq!(Selection::of(&families, open[2]), bold);
+    }
+
+    #[test]
+    fn arrow_keys_expand_enter_leave_and_collapse_families() {
+        let families = group_families(rows());
+        let none = HashSet::new();
+        let go = expanded(&["go"]);
+        let closed = list_items(&families, &none);
+        let open = list_items(&families, &go);
+        assert_eq!(
+            tree_right(&families, &closed, &none, 0),
+            TreeMove::Expand(key("go"))
+        );
+        assert_eq!(tree_right(&families, &open, &go, 0), TreeMove::Select(1));
+        assert_eq!(tree_right(&families, &open, &go, 2), TreeMove::Nothing);
+        assert_eq!(
+            tree_left(&families, &open, &go, 0),
+            TreeMove::Collapse(key("go"))
+        );
+        assert_eq!(tree_left(&families, &open, &go, 2), TreeMove::Select(0));
+        assert_eq!(tree_left(&families, &closed, &none, 1), TreeMove::Nothing);
+        assert_eq!(tree_left(&families, &closed, &none, 9), TreeMove::Nothing);
+    }
+
+    #[test]
+    fn family_badges_summarise_their_faces() {
+        let go = &group_families(rows())[0].faces;
+        assert_eq!(family_badge(go, &Knowledge::default()), None);
+        let mut marked = Knowledge::default();
+        marked.mark_installed([FontId(1)]);
+        assert_eq!(
+            family_badge(go, &marked),
+            Some(Badge::Partial {
+                installed: 1,
+                total: 2
+            })
+        );
+        let state = |a, b| Knowledge::Scanned([(FontId(1), a), (FontId(2), b)].into());
+        assert_eq!(family_badge(go, &state(true, true)), Some(Badge::Installed));
+        assert_eq!(
+            family_badge(go, &state(false, false)),
+            Some(Badge::NotInstalled)
+        );
+        // Imported after the scan: unknown, and nothing installed.
+        let partial_scan = Knowledge::Scanned([(FontId(1), false)].into());
+        assert_eq!(family_badge(go, &partial_scan), None);
+        assert_eq!(
+            Badge::Partial {
+                installed: 3,
+                total: 5
+            }
+            .label(),
+            "3 of 5 installed"
+        );
+    }
+
+    #[test]
+    fn labels_describe_faces_and_families() {
         let r = row(4, "Go", "Bold", FontFormat::Ttc);
-        assert_eq!(row_detail(&r), "Bold  ·  TTC");
+        assert_eq!(face_detail(&r), "TTC  ·  Go-Bold");
         assert_eq!(metadata_tags(&r), ["Go-Bold", "TTC", "file 4", "face 0"]);
-        assert_eq!(count_label(2, 886), "2 of 886 font faces");
+        let families = group_families(rows());
+        assert_eq!(
+            count_label(&families, 886),
+            "2 families  ·  3 of 886 font faces"
+        );
+        assert_eq!(
+            count_label(&families[1..], 3),
+            "1 family  ·  1 of 3 font faces"
+        );
+        assert_eq!(family_detail(&families[0]), "2 styles");
+        assert_eq!(family_detail(&families[1]), "1 style");
+        assert_eq!(
+            family_tags(&families[0]),
+            ["2 styles", "TTC, TTF", "2 files"]
+        );
         assert_eq!(EmptyState::for_rows(0), EmptyState::EmptyLibrary);
         assert_eq!(EmptyState::for_rows(3), EmptyState::NoMatches);
+    }
+
+    #[test]
+    fn deleting_a_family_warns_about_other_faces_in_its_files() {
+        // Go Bold shares a collection with an Inter face.
+        let mut all = rows();
+        all[2].font_file_id = FontFileId(2);
+        let families = group_families(all.clone());
+        assert_eq!(families[0].files(), [FontFileId(1), FontFileId(2)]);
+        assert_eq!(
+            delete_family_message(&families[0], &all),
+            "Remove the 2 files holding the 2 listed faces of Go from the library? \
+             Those files hold 3 faces in all, including other families. \
+             This cannot be undone. Installed system fonts remain installed."
+        );
+        let alone = group_families(rows());
+        assert!(!delete_family_message(&alone[1], &rows()).contains("other families"));
+        assert_eq!(delete_status(1), "Font file removed from the library.");
+        assert_eq!(delete_status(2), "2 font files removed from the library.");
     }
 
     #[test]

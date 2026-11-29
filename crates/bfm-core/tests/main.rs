@@ -7,5 +7,6 @@ mod backup_tests;
 mod extract_tests;
 mod import_tests;
 mod install_tests;
+mod migration_tests;
 mod parse_tests;
 mod scan_tests;

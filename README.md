@@ -7,7 +7,9 @@ A font library manager with a GPUI desktop app.
 - `crates/bfm-core`: everything except the user interface. It has no GPUI
   dependency, and tests drive it directly.
   - `db`: opening the database and running migrations. The schema version is
-    SQLite's `user_version`.
+    SQLite's `user_version`. A migration is SQL, or SQL followed by a Rust
+    backfill that reads the stored files (as for each face's weight, width
+    and italic flag).
   - `fontparse`: file formats, the raw `name` reader (`read-fonts`), canonical
     name selection and normalisation.
   - `sfnt`: the collection header and table directory, face extraction, and
@@ -18,7 +20,8 @@ A font library manager with a GPUI desktop app.
   - `backup`: age-encrypted backup and restore.
 - `crates/bfm-desktop`: the GPUI app (binary `bfm-desktop`).
   - `model`: the pure UI state and text: scopes, install knowledge,
-    filtering, messages and form validation.
+    filtering, grouping into families, the list's rows and selection,
+    messages and form validation.
   - `worker`: the shared database handle and worker threads.
   - `specimen`: loading library faces into GPUI's text system.
   - `app`: the library window. `passphrase`: the backup passphrase form.
@@ -49,7 +52,16 @@ cargo build --release -p bfm-desktop               # Windows: GUI subsystem
   accepts any picked file and rejects one without an `.age` extension,
   because GPUI's open dialog has no extension filter. Import font likewise
   rejects unsupported files after they are picked, and allows several files.
-- Up and Down move the selection in the face list and keep it centred.
+- The list groups faces into families by typographic family name (name ID
+  16, else 1), as Windows Settings does. Families are collapsed until
+  expanded, and a family's faces are ordered by width, weight, then upright
+  before italic. Selecting a family previews one line in each listed face,
+  and its Install and Delete buttons act on the listed faces and their
+  files. Search and the installed filter apply to faces; a family is listed
+  when any of its faces is.
+- Up and Down move the selection in the list and keep it centred. Right
+  expands a family or steps into it; Left collapses it or steps out of a
+  face to its family.
 - The window has a System / Light / Dark appearance setting. It is saved in
   `bevans-font-manager/appearance` under `%APPDATA%` (Windows),
   `~/Library/Application Support` (macOS) or `$XDG_CONFIG_HOME`/`~/.config`,

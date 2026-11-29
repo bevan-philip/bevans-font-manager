@@ -93,3 +93,23 @@ fn face_style_reads_os2() {
         400
     );
 }
+
+#[test]
+fn face_style_at_reads_a_collection_face_in_place() {
+    let collection = fixture("go-regular-bold.ttc");
+    let bold = fontparse::face_style_at(&collection, 1);
+    assert_eq!((bold.weight, bold.width, bold.italic), (600, 5, false));
+    assert_eq!(fontparse::face_style_at(&collection, 0).weight, 400);
+    // A face that cannot be read is regular.
+    assert_eq!(
+        fontparse::face_style_at(&collection, 9),
+        fontparse::FaceStyle::default()
+    );
+}
+
+#[test]
+fn parsed_faces_carry_their_style() {
+    let parsed = fontparse::parse(&fixture("go-regular-bold.ttc")).unwrap();
+    let weights: Vec<u16> = parsed.faces.iter().map(|f| f.style.weight).collect();
+    assert_eq!(weights, [400, 600]);
+}

@@ -4,6 +4,7 @@
 //! operation on a worker thread through [`AppView::run`]: one at a time, with
 //! the result applied back on the UI thread.
 
+use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -12,7 +13,7 @@ use bfm_core::backup::{self, Overwrite, WorkFactor};
 use bfm_core::install::{self, InstallEnv, InstallResult, InstallTarget};
 use bfm_core::library::{self, FontRow};
 use bfm_core::sysfonts;
-use bfm_core::{CancelToken, FontFileId, SecretString};
+use bfm_core::{CancelToken, FontFileId, FontId, SecretString};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
@@ -31,12 +32,18 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::appearance::{self, Appearance};
-use crate::model::{self, Badge, EmptyState, ImportSummary, Knowledge, SamplePreset, Scope};
+use crate::model::{
+    self, Badge, EmptyState, Family, FamilyKey, ImportSummary, Knowledge, ListItem, SamplePreset,
+    Scope, Selection, TreeMove,
+};
 use crate::passphrase::{Confirmation, PassphraseForm, Submit};
-use crate::specimen::{self, LoadedFonts, Specimen};
+use crate::specimen::{self, FamilyLine, LoadedFonts, Specimen};
 use crate::worker::{Library, Workers};
 
-gpui_kit::actions!(font_list, [SelectNext, SelectPrevious]);
+gpui_kit::actions!(
+    font_list,
+    [SelectNext, SelectPrevious, ExpandFamily, CollapseFamily]
+);
 
 const CONTEXT: &str = "FontList";
 const ROW_HEIGHT: f32 = 52.;
@@ -47,6 +54,8 @@ pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("down", SelectNext, Some(CONTEXT)),
         KeyBinding::new("up", SelectPrevious, Some(CONTEXT)),
+        KeyBinding::new("right", ExpandFamily, Some(CONTEXT)),
+        KeyBinding::new("left", CollapseFamily, Some(CONTEXT)),
     ]);
 }
 
@@ -58,16 +67,39 @@ enum Activity {
     Busy,
 }
 
+/// The specimen and the faces it is of, so a selection whose faces have not
+/// changed keeps its specimen instead of loading it again.
+struct Preview {
+    faces: Vec<FontId>,
+    specimen: Specimen,
+}
+
+impl Preview {
+    const NONE: Preview = Preview {
+        faces: Vec::new(),
+        specimen: Specimen::None,
+    };
+
+    fn shows(&self, faces: &[FontId]) -> bool {
+        self.faces == faces && !matches!(self.specimen, Specimen::None)
+    }
+}
+
 pub struct AppView {
     library: Library,
     workers: Workers,
     rows: Vec<FontRow>,
-    visible: Vec<FontRow>,
+    /// The rows the search and scope keep, grouped by family.
+    families: Vec<Family>,
+    expanded: HashSet<FamilyKey>,
+    /// The list's rows, from `families` and `expanded`.
+    items: Vec<ListItem>,
     knowledge: Knowledge,
     scope: Scope,
-    selected: Option<FontRow>,
+    /// Always one of `items`, or `None` when the list is empty.
+    selected: Option<Selection>,
     empty: EmptyState,
-    specimen: Specimen,
+    preview: Preview,
     next_request: u64,
     loaded_fonts: LoadedFonts,
     activity: Activity,
@@ -78,6 +110,7 @@ pub struct AppView {
     slider: Entity<SliderState>,
     list_scroll: UniformListScrollHandle,
     list_focus: FocusHandle,
+    specimen_scroll: ScrollHandle,
     appearance: Appearance,
     appearance_store: appearance::Store,
     _subscriptions: Vec<Subscription>,
@@ -132,12 +165,14 @@ impl AppView {
             library,
             workers,
             rows: Vec::new(),
-            visible: Vec::new(),
+            families: Vec::new(),
+            expanded: HashSet::new(),
+            items: Vec::new(),
             knowledge: Knowledge::default(),
             scope: Scope::All,
             selected: None,
             empty: EmptyState::Loading,
-            specimen: Specimen::None,
+            preview: Preview::NONE,
             next_request: 0,
             loaded_fonts: LoadedFonts::default(),
             activity: Activity::Idle,
@@ -148,6 +183,7 @@ impl AppView {
             slider,
             list_scroll: UniformListScrollHandle::new(),
             list_focus: cx.focus_handle(),
+            specimen_scroll: ScrollHandle::new(),
             appearance,
             appearance_store,
             _subscriptions: subscriptions,
@@ -166,12 +202,49 @@ impl AppView {
         &self.rows
     }
 
-    pub fn visible(&self) -> &[FontRow] {
-        &self.visible
+    pub fn families(&self) -> &[Family] {
+        &self.families
     }
 
-    pub fn selected(&self) -> Option<&FontRow> {
+    pub fn items(&self) -> &[ListItem] {
+        &self.items
+    }
+
+    pub fn selection(&self) -> Option<&Selection> {
         self.selected.as_ref()
+    }
+
+    fn family(&self, key: &FamilyKey) -> Option<&Family> {
+        self.families.iter().find(|f| &f.key == key)
+    }
+
+    /// The selected family, or the family of the selected face.
+    pub fn selected_family(&self) -> Option<&Family> {
+        self.family(self.selected.as_ref()?.family())
+    }
+
+    /// The selected face; `None` when a family or nothing is selected.
+    pub fn selected_face(&self) -> Option<&FontRow> {
+        match self.selected.as_ref()? {
+            Selection::Face { family, font } => self
+                .family(family)?
+                .faces
+                .iter()
+                .find(|f| f.font_id == *font),
+            Selection::Family(_) => None,
+        }
+    }
+
+    /// The faces the selection shows: one face, or a family's listed faces.
+    fn selected_faces(&self) -> Vec<FontRow> {
+        match self.selected {
+            Some(Selection::Face { .. }) => self.selected_face().cloned().into_iter().collect(),
+            Some(Selection::Family(_)) => self
+                .selected_family()
+                .map(|f| f.faces.clone())
+                .unwrap_or_default(),
+            None => Vec::new(),
+        }
     }
 
     pub fn status(&self) -> &str {
@@ -183,7 +256,7 @@ impl AppView {
     }
 
     pub fn specimen(&self) -> &Specimen {
-        &self.specimen
+        &self.preview.specimen
     }
 
     pub fn knowledge(&self) -> &Knowledge {
@@ -301,9 +374,16 @@ impl AppView {
 
     fn apply_filter(&mut self, cx: &mut Context<Self>) {
         let query = self.search.read(cx).value();
-        self.visible = model::filter_rows(&self.rows, &query, self.scope, &self.knowledge);
-        let previous = self.selected.as_ref().map(|row| row.font_id);
-        match model::reselect(&self.visible, previous) {
+        let rows = model::filter_rows(&self.rows, &query, self.scope, &self.knowledge);
+        self.families = model::group_families(rows);
+        self.relist(cx);
+    }
+
+    /// Rebuilds the list's rows from the families and the expanded set, then
+    /// keeps the selection or moves it (see [`model::reselect`]).
+    fn relist(&mut self, cx: &mut Context<Self>) {
+        self.items = model::list_items(&self.families, &self.expanded);
+        match model::reselect(&self.families, &self.items, self.selected.as_ref()) {
             Some(ix) => self.select_index(ix, cx),
             None => {
                 self.clear_selection();
@@ -311,6 +391,40 @@ impl AppView {
             }
         }
         cx.notify();
+    }
+
+    /// Expands a collapsed family or collapses an expanded one.
+    pub fn toggle_family(&mut self, key: FamilyKey, cx: &mut Context<Self>) {
+        if !self.expanded.remove(&key) {
+            self.expanded.insert(key);
+        }
+        self.relist(cx);
+    }
+
+    fn apply_tree_move(&mut self, step: TreeMove, cx: &mut Context<Self>) {
+        match step {
+            TreeMove::Expand(key) | TreeMove::Collapse(key) => self.toggle_family(key, cx),
+            TreeMove::Select(ix) => self.select_index(ix, cx),
+            TreeMove::Nothing => {}
+        }
+    }
+
+    fn current_index(&self) -> Option<usize> {
+        model::position(&self.families, &self.items, self.selected.as_ref()?)
+    }
+
+    fn expand_current(&mut self, cx: &mut Context<Self>) {
+        if let Some(current) = self.current_index() {
+            let step = model::tree_right(&self.families, &self.items, &self.expanded, current);
+            self.apply_tree_move(step, cx);
+        }
+    }
+
+    fn collapse_current(&mut self, cx: &mut Context<Self>) {
+        if let Some(current) = self.current_index() {
+            let step = model::tree_left(&self.families, &self.items, &self.expanded, current);
+            self.apply_tree_move(step, cx);
+        }
     }
 
     pub fn set_scope(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
@@ -326,38 +440,34 @@ impl AppView {
 
     fn clear_selection(&mut self) {
         self.selected = None;
-        self.specimen = Specimen::None;
+        self.preview = Preview::NONE;
     }
 
-    /// Selects a visible row and loads its specimen, unless it is already the
-    /// selection.
+    /// Selects a list row and loads its specimen, unless the specimen already
+    /// shows the same faces.
     pub fn select_index(&mut self, ix: usize, cx: &mut Context<Self>) {
-        let Some(row) = self.visible.get(ix).cloned() else {
+        let Some(&item) = self.items.get(ix) else {
             return;
         };
         self.list_scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
-        let unchanged = self
-            .selected
-            .as_ref()
-            .is_some_and(|s| s.font_id == row.font_id)
-            && !matches!(self.specimen, Specimen::None);
-        self.selected = Some(row.clone());
-        if !unchanged {
-            self.load_specimen(row, cx);
+        self.selected = Some(Selection::of(&self.families, item));
+        let faces = self.selected_faces();
+        let ids: Vec<FontId> = faces.iter().map(|f| f.font_id).collect();
+        if !self.preview.shows(&ids) {
+            match item {
+                ListItem::Face { .. } => self.load_face_specimen(faces, cx),
+                ListItem::Family(_) => self.load_family_specimen(faces, cx),
+            }
         }
         cx.notify();
     }
 
     fn step_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.visible.is_empty() {
+        if self.items.is_empty() {
             return;
         }
-        let current = self
-            .selected
-            .as_ref()
-            .and_then(|s| self.visible.iter().position(|r| r.font_id == s.font_id));
-        let next = match current {
-            Some(ix) => (ix as isize + delta).clamp(0, self.visible.len() as isize - 1) as usize,
+        let next = match self.current_index() {
+            Some(ix) => (ix as isize + delta).clamp(0, self.items.len() as isize - 1) as usize,
             None => 0,
         };
         self.select_index(next, cx);
@@ -366,23 +476,55 @@ impl AppView {
             .scroll_to_item(next, ScrollStrategy::Center);
     }
 
-    /// Reads the face off the UI thread (under the library lock), renames it
-    /// there, and loads it into the text system back on the UI thread. A load
-    /// that finishes after the selection changed is discarded.
-    fn load_specimen(&mut self, row: FontRow, cx: &mut Context<Self>) {
+    /// Starts a specimen load for `faces` and returns its request number. A
+    /// load that finishes after another has started is discarded.
+    fn begin_load(&mut self, faces: &[FontRow]) -> u64 {
+        // A new specimen starts at its top, not where the last one was left.
+        self.specimen_scroll.set_offset(Point::default());
         self.next_request += 1;
-        let request = self.next_request;
-        self.specimen = Specimen::Loading {
-            font_id: row.font_id,
-            request,
+        self.preview = Preview {
+            faces: faces.iter().map(|f| f.font_id).collect(),
+            specimen: Specimen::Loading {
+                request: self.next_request,
+            },
         };
+        self.next_request
+    }
+
+    /// Reads and renames each face off the UI thread (under the library
+    /// lock), then hands the results to `finish` back on the UI thread, unless
+    /// the selection moved on.
+    fn load_faces(
+        &mut self,
+        faces: Vec<FontRow>,
+        finish: impl FnOnce(
+            &mut Self,
+            Vec<(FontRow, Result<specimen::PreparedFace, String>)>,
+            &mut Context<Self>,
+        ) -> Specimen
+        + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let request = self.begin_load(&faces);
         let library = self.library.clone();
         let prepared = self.workers.spawn(move |_| {
             library
-                .with(|db| library::face_data(db.conn(), row.font_file_id, row.collection_index))
-                .map_err(|e| e.to_string())?
+                .with(|db| {
+                    faces
+                        .into_iter()
+                        .map(|row| {
+                            let face = library::face_data(
+                                db.conn(),
+                                row.font_file_id,
+                                row.collection_index,
+                            )
+                            .map_err(|e| e.to_string())
+                            .and_then(|face| specimen::prepare(&face));
+                            (row, face)
+                        })
+                        .collect::<Vec<_>>()
+                })
                 .map_err(|e| e.to_string())
-                .and_then(|face| specimen::prepare(&face))
         });
         let cancel = self.workers.cancel_token().clone();
         cx.spawn(async move |this, cx| {
@@ -391,22 +533,62 @@ impl AppView {
                 return;
             }
             this.update(cx, |view, cx| {
-                if !matches!(view.specimen, Specimen::Loading { request: r, .. } if r == request) {
+                let current = matches!(
+                    view.preview.specimen,
+                    Specimen::Loading { request: r } if r == request
+                );
+                if !current {
                     return;
                 }
-                let loaded = prepared
+                let specimen = match prepared
                     .map_err(|_| "the preview stopped unexpectedly".to_string())
                     .and_then(|p| p)
-                    .and_then(|face| view.loaded_fonts.load(face, cx));
-                view.specimen = match loaded {
-                    Ok(font) => Specimen::Ready(font),
+                {
+                    Ok(faces) => finish(view, faces, cx),
                     Err(e) => Specimen::Unavailable(e),
                 };
+                view.preview.specimen = specimen;
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    fn load_face_specimen(&mut self, faces: Vec<FontRow>, cx: &mut Context<Self>) {
+        self.load_faces(
+            faces,
+            |view, faces, cx| {
+                let loaded = match faces.into_iter().next() {
+                    Some((_, face)) => face.and_then(|face| view.loaded_fonts.load(face, cx)),
+                    None => Err("the face is no longer in the library".into()),
+                };
+                match loaded {
+                    Ok(font) => Specimen::Ready(font),
+                    Err(e) => Specimen::Unavailable(e),
+                }
+            },
+            cx,
+        );
+    }
+
+    fn load_family_specimen(&mut self, faces: Vec<FontRow>, cx: &mut Context<Self>) {
+        self.load_faces(
+            faces,
+            |view, faces, cx| {
+                Specimen::Family(
+                    faces
+                        .into_iter()
+                        .map(|(row, face)| FamilyLine {
+                            font_id: row.font_id,
+                            style_name: row.subfamily_name,
+                            font: face.and_then(|face| view.loaded_fonts.load(face, cx)),
+                        })
+                        .collect(),
+                )
+            },
+            cx,
+        );
     }
 
     // ------------------------------------------------------------------
@@ -531,10 +713,31 @@ impl AppView {
     }
 
     fn install_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(file) = self.selected.as_ref().map(|r| r.font_file_id) else {
+        if let Some(family) = self
+            .selected_family()
+            .filter(|_| self.selected_face().is_none())
+        {
+            let ids = family.face_ids();
+            let message = format!(
+                "Install the {} listed faces of {} into the system's per-user font folder? \
+                 Already installed faces will be skipped.",
+                ids.len(),
+                family.name
+            );
+            self.confirm(
+                "Install font family?",
+                message,
+                "Install",
+                move |this, window, cx| this.install(InstallTarget::Faces(ids.clone()), window, cx),
+                window,
+                cx,
+            );
+            return;
+        }
+        let Some(file) = self.selected_face().map(|r| r.font_file_id) else {
             return;
         };
-        let count = model::faces_in_file(&self.rows, file);
+        let count = model::faces_in_files(&self.rows, &[file]);
         self.confirm(
             "Install font file?",
             format!(
@@ -548,10 +751,10 @@ impl AppView {
     }
 
     fn install_filtered(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.visible.is_empty() {
+        let ids: Vec<_> = self.families.iter().flat_map(Family::face_ids).collect();
+        if ids.is_empty() {
             return;
         }
-        let ids: Vec<_> = self.visible.iter().map(|row| row.font_id).collect();
         self.confirm(
             "Install filtered fonts?",
             format!(
@@ -615,10 +818,26 @@ impl AppView {
     // ------------------------------------------------------------------
 
     fn delete_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(file) = self.selected.as_ref().map(|r| r.font_file_id) else {
+        if let Some(family) = self
+            .selected_family()
+            .filter(|_| self.selected_face().is_none())
+        {
+            let files = family.files();
+            let message = model::delete_family_message(family, &self.rows);
+            self.confirm(
+                "Delete font family?",
+                message,
+                "Delete",
+                move |this, window, cx| this.delete_files(files.clone(), window, cx),
+                window,
+                cx,
+            );
+            return;
+        }
+        let Some(file) = self.selected_face().map(|r| r.font_file_id) else {
             return;
         };
-        let count = model::faces_in_file(&self.rows, file);
+        let count = model::faces_in_files(&self.rows, &[file]);
         self.confirm(
             "Delete font file?",
             format!(
@@ -626,29 +845,36 @@ impl AppView {
                  This cannot be undone. Installed system fonts remain installed."
             ),
             "Delete",
-            move |this, window, cx| this.delete_file(file, window, cx),
+            move |this, window, cx| this.delete_files(vec![file], window, cx),
             window,
             cx,
         );
     }
 
-    pub fn delete_file(&mut self, file: FontFileId, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn delete_files(
+        &mut self,
+        files: Vec<FontFileId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.run(
-            "Deleting font file...",
-            move |library, _| -> Result<Vec<FontRow>, String> {
+            "Deleting font files...",
+            move |library, _| -> Result<(usize, Vec<FontRow>), String> {
                 library
-                    .with(|db| {
-                        library::delete_files(db.conn_mut(), &[file])?;
-                        library::list_fonts(db.conn())
+                    .with(|db| -> Result<_, String> {
+                        let result = library::delete_files(db.conn_mut(), &files)
+                            .map_err(|e| e.to_string())?;
+                        let rows = library::list_fonts(db.conn()).map_err(|e| e.to_string())?;
+                        Ok((result.deleted.len(), rows))
                     })
-                    .map_err(|e| e.to_string())?
                     .map_err(|e| e.to_string())
+                    .and_then(|rows| rows)
             },
-            |this, rows, window, cx| match rows {
-                Ok(rows) => {
+            |this, result, window, cx| match result {
+                Ok((deleted, rows)) => {
                     this.rows = rows;
                     this.apply_filter(cx);
-                    this.status = "Font file removed from the library.".into();
+                    this.status = model::delete_status(deleted).into();
                 }
                 Err(e) => this.fail(e, window, cx),
             },
@@ -915,7 +1141,7 @@ impl AppView {
         let theme = cx.theme();
         let busy = self.busy();
         let view = cx.entity().downgrade();
-        let visible = self.visible.len();
+        let visible: usize = self.families.iter().map(|f| f.faces.len()).sum();
         let has_rows = !self.rows.is_empty();
         let appearance_buttons = Appearance::ALL.map(|appearance| {
             let icon = match appearance {
@@ -1081,7 +1307,7 @@ impl AppView {
                 .small()
                 .selected(self.scope == scope)
         });
-        let list: AnyElement = if self.visible.is_empty() {
+        let list: AnyElement = if self.items.is_empty() {
             v_flex()
                 .size_full()
                 .items_center()
@@ -1096,7 +1322,7 @@ impl AppView {
                 .child(
                     uniform_list(
                         "font-list",
-                        self.visible.len(),
+                        self.items.len(),
                         cx.processor(|this, range: Range<usize>, _, cx| {
                             this.render_rows(range, cx)
                         }),
@@ -1143,7 +1369,7 @@ impl AppView {
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(model::count_label(self.visible.len(), self.rows.len())),
+                            .child(model::count_label(&self.families, self.rows.len())),
                     ),
             )
             .child(
@@ -1156,6 +1382,10 @@ impl AppView {
                     )
                     .on_action(
                         cx.listener(|this, _: &SelectPrevious, _, cx| this.step_selection(-1, cx)),
+                    )
+                    .on_action(cx.listener(|this, _: &ExpandFamily, _, cx| this.expand_current(cx)))
+                    .on_action(
+                        cx.listener(|this, _: &CollapseFamily, _, cx| this.collapse_current(cx)),
                     )
                     .relative()
                     .flex_1()
@@ -1170,15 +1400,57 @@ impl AppView {
 
     fn render_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
         let theme = cx.theme().clone();
-        let selected = self.selected.as_ref().map(|r| r.font_id);
         range
-            .filter_map(|ix| self.visible.get(ix).map(|row| (ix, row)))
-            .map(|(ix, row)| {
-                let is_selected = Some(row.font_id) == selected;
-                let badge = self.knowledge.state(row.font_id).badge().map(|badge| {
+            .filter_map(|ix| self.items.get(ix).map(|&item| (ix, item)))
+            .map(|(ix, item)| {
+                let is_selected =
+                    self.selected.as_ref() == Some(&Selection::of(&self.families, item));
+                let (title, detail, badge, lead): (String, String, Option<Badge>, AnyElement) =
+                    match item {
+                        ListItem::Family(family_ix) => {
+                            let family = &self.families[family_ix];
+                            let key = family.key.clone();
+                            let icon = if self.expanded.contains(&family.key) {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            };
+                            let toggle = div()
+                                .id(SharedString::from(format!("toggle-{ix}")))
+                                .flex_shrink_0()
+                                .p_1()
+                                .rounded(theme.radius)
+                                .hover(|d| d.bg(theme.muted))
+                                .child(Icon::new(icon).small().text_color(theme.muted_foreground))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.list_focus.focus(window, cx);
+                                    this.toggle_family(key.clone(), cx);
+                                }));
+                            (
+                                family.name.clone(),
+                                model::family_detail(family),
+                                model::family_badge(&family.faces, &self.knowledge),
+                                toggle.into_any_element(),
+                            )
+                        }
+                        ListItem::Face { family, face } => {
+                            let row = &self.families[family].faces[face];
+                            (
+                                row.subfamily_name.clone(),
+                                model::face_detail(row),
+                                self.knowledge.state(row.font_id).badge(),
+                                // Lines the face up under its family's name.
+                                div().w(px(24.)).flex_shrink_0().into_any_element(),
+                            )
+                        }
+                    };
+                let is_family = matches!(item, ListItem::Family(_));
+                let badge = badge.map(|badge| {
                     match badge {
                         Badge::Installed => Tag::success().outline(),
                         Badge::NotInstalled => Tag::secondary().outline(),
+                        Badge::Partial { .. } => Tag::info().outline(),
                     }
                     .small()
                     .flex_shrink_0()
@@ -1192,14 +1464,15 @@ impl AppView {
                     .id(ix)
                     .w_full()
                     .h(px(ROW_HEIGHT))
-                    .pl_3()
+                    .pl_2()
                     .pr_5()
-                    .gap_2()
+                    .gap_1()
                     .items_center()
                     .overflow_hidden()
                     .relative()
                     .border_b_1()
                     .border_color(theme.border)
+                    .when(!is_family, |d| d.bg(theme.secondary.opacity(0.5)))
                     .when(is_selected, |d| {
                         d.bg(theme.list_active).text_color(theme.foreground).child(
                             div()
@@ -1212,6 +1485,7 @@ impl AppView {
                         )
                     })
                     .when(!is_selected, |d| d.hover(|d| d.bg(theme.list_hover)))
+                    .child(lead)
                     .child(
                         v_flex()
                             .flex_1()
@@ -1221,11 +1495,11 @@ impl AppView {
                                 div()
                                     .text_size(px(14.))
                                     .line_height(px(18.))
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .when(is_family, |d| d.font_weight(FontWeight::SEMIBOLD))
                                     .whitespace_nowrap()
                                     .text_ellipsis()
                                     .overflow_hidden()
-                                    .child(row.family_name.clone()),
+                                    .child(title),
                             )
                             .child(
                                 div()
@@ -1235,7 +1509,7 @@ impl AppView {
                                     .whitespace_nowrap()
                                     .text_ellipsis()
                                     .overflow_hidden()
-                                    .child(model::row_detail(row)),
+                                    .child(detail),
                             ),
                     )
                     .children(badge)
@@ -1328,23 +1602,49 @@ impl AppView {
     }
 
     fn render_detail(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(row) = &self.selected else {
-            return div()
-                .size_full()
-                .pl_3()
-                .child(self.render_empty(cx))
-                .into_any_element();
+        let header = match (self.selected_face(), self.selected_family()) {
+            (Some(row), _) => DetailHeader {
+                title: row.family_name.clone(),
+                subtitle: Some(row.subfamily_name.clone()),
+                tags: model::metadata_tags(row),
+                install: "Install font file",
+                delete: "Delete from library",
+            },
+            (None, Some(family)) => DetailHeader {
+                title: family.name.clone(),
+                subtitle: None,
+                tags: model::family_tags(family),
+                install: "Install family",
+                delete: "Delete family",
+            },
+            (None, None) => {
+                return div()
+                    .size_full()
+                    .pl_3()
+                    .child(self.render_empty(cx))
+                    .into_any_element();
+            }
         };
         let theme = cx.theme();
         let busy = self.busy();
         let sample = self.sample.read(cx).value();
-        let specimen: AnyElement = match &self.specimen {
+        let size = px(self.size);
+        let unavailable = |e: &str| {
+            h_flex()
+                .gap_2()
+                .items_center()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child(Tag::warning().small().child("Preview unavailable"))
+                .child(e.to_string())
+        };
+        let specimen: AnyElement = match &self.preview.specimen {
             Specimen::Ready(font) => v_flex()
                 .gap_1()
                 .children(sample.split('\n').map(|line| {
                     div()
                         .font(font.clone())
-                        .text_size(px(self.size))
+                        .text_size(size)
                         .line_height(relative(1.25))
                         .child(if line.is_empty() {
                             " ".to_string()
@@ -1353,14 +1653,39 @@ impl AppView {
                         })
                 }))
                 .into_any_element(),
-            Specimen::Unavailable(e) => h_flex()
-                .gap_2()
-                .items_center()
-                .text_sm()
-                .text_color(theme.muted_foreground)
-                .child(Tag::warning().small().child("Preview unavailable"))
-                .child(e.clone())
-                .into_any_element(),
+            Specimen::Family(lines) => {
+                // One line of the sample in each face, as a waterfall.
+                let text = sample
+                    .lines()
+                    .find(|line| !line.trim().is_empty())
+                    .unwrap_or(" ")
+                    .to_string();
+                v_flex()
+                    .gap_4()
+                    .children(lines.iter().map(|line| {
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(line.style_name.clone()),
+                            )
+                            .child(match &line.font {
+                                Ok(font) => div()
+                                    .font(font.clone())
+                                    .text_size(size)
+                                    .line_height(relative(1.25))
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .child(text.clone())
+                                    .into_any_element(),
+                                Err(e) => unavailable(e).into_any_element(),
+                            })
+                    }))
+                    .into_any_element()
+            }
+            Specimen::Unavailable(e) => unavailable(e).into_any_element(),
             Specimen::Loading { .. } => h_flex()
                 .gap_2()
                 .items_center()
@@ -1400,37 +1725,46 @@ impl AppView {
                             .whitespace_nowrap()
                             .text_ellipsis()
                             .overflow_hidden()
-                            .child(row.family_name.clone()),
+                            .child(header.title),
                     )
                     .child(
                         h_flex()
                             .gap_2()
                             .items_center()
                             .flex_wrap()
-                            .child(
-                                div()
-                                    .text_color(theme.muted_foreground)
-                                    .child(row.subfamily_name.clone()),
-                            )
+                            .children(header.subtitle.map(|subtitle| {
+                                div().text_color(theme.muted_foreground).child(subtitle)
+                            }))
                             .children(
-                                model::metadata_tags(row)
+                                header
+                                    .tags
                                     .into_iter()
                                     .map(|tag| Tag::secondary().outline().small().child(tag)),
                             ),
                     ),
             )
             .child(
+                // The frame clips; the padding is inside the scrolled content,
+                // so text never slides under the frame's edge and the last
+                // line keeps its bottom margin.
                 div()
-                    .id("specimen")
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .p_5()
-                    .overflow_y_scroll()
+                    .overflow_hidden()
                     .rounded(theme.radius)
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.secondary)
-                    .child(specimen),
+                    .child(
+                        div()
+                            .id("specimen")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.specimen_scroll)
+                            .child(div().p_5().pr_6().child(specimen)),
+                    )
+                    .child(Scrollbar::vertical(&self.specimen_scroll)),
             )
             .child(
                 h_flex()
@@ -1462,7 +1796,7 @@ impl AppView {
                         Button::new("install-selected")
                             .primary()
                             .icon(IconName::Download)
-                            .label("Install font file")
+                            .label(header.install)
                             .disabled(busy)
                             .on_click(cx.listener(|t, _, w, cx| t.install_selected(w, cx))),
                     )
@@ -1471,7 +1805,7 @@ impl AppView {
                             .danger()
                             .outline()
                             .icon(IconName::Trash)
-                            .label("Delete from library")
+                            .label(header.delete)
                             .disabled(busy)
                             .on_click(cx.listener(|t, _, w, cx| t.delete_selected(w, cx))),
                     ),
@@ -1603,6 +1937,15 @@ impl Render for AppView {
             .child(self.render_footer(cx))
             .child(self.render_drop_overlay(cx))
     }
+}
+
+/// What the detail pane says about the selection: a face or a family.
+struct DetailHeader {
+    title: String,
+    subtitle: Option<String>,
+    tags: Vec<String>,
+    install: &'static str,
+    delete: &'static str,
 }
 
 /// A dropdown item that runs `action` on the view.

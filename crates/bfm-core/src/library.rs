@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::db::sql;
-use crate::fontparse::{self, FaceKey, FontFormat, ParseError, ParsedFace};
+use crate::fontparse::{self, FaceKey, FaceStyle, FontFormat, ParseError, ParsedFace};
 use crate::ids::{CancelToken, Cancelled, FontFileId, FontId};
 use crate::sfnt::{self, SfntError};
 
@@ -27,6 +27,7 @@ pub struct FontRow {
     pub font_file_id: FontFileId,
     pub format: FontFormat,
     pub collection_index: u32,
+    pub style: FaceStyle,
 }
 
 impl FontRow {
@@ -198,6 +199,9 @@ fn store(tx: &Transaction<'_>, prepared: &PreparedImport) -> Result<Imported, Im
                 blank_to_null(&names.designer),
                 blank_to_null(&names.license),
                 blank_to_null(&names.description),
+                face.style.weight,
+                face.style.width,
+                face.style.italic,
             ],
             |row| row.get(0),
         )?;
@@ -370,6 +374,11 @@ pub fn list_fonts(conn: &Connection) -> Result<Vec<FontRow>, rusqlite::Error> {
                 )
             })?,
             collection_index: row.get(7)?,
+            style: FaceStyle {
+                weight: row.get(8)?,
+                width: row.get(9)?,
+                italic: row.get(10)?,
+            },
         })
     })?;
     rows.collect()

@@ -7,7 +7,7 @@
 //! own weight and style.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use bfm_core::FontId;
 use bfm_core::fontparse::{self, FaceStyle};
@@ -48,28 +48,46 @@ pub fn font(family: SharedString, style: FaceStyle) -> Font {
     }
 }
 
-/// The synthetic families already given to the text system this process.
+/// Every face given to the text system this process, by synthetic family,
+/// with the outcome of loading it.
+///
+/// The outcome is decided once, straight after the face is added. Adding
+/// fonts clears the text system's font cache, and the check asks that cache
+/// which font a resolved ID belongs to; later, other fonts can map to the
+/// same ID and the answer stops being about this face.
 #[derive(Default)]
-pub struct LoadedFonts(HashSet<SharedString>);
+pub struct LoadedFonts(HashMap<SharedString, Result<Font, String>>);
 
 impl LoadedFonts {
-    /// Loads `face` if it is new, then checks that the text system resolves
-    /// its family to the face itself rather than silently falling back.
+    /// Loads `face` if it is new, checking that the text system resolves its
+    /// family to the face itself rather than silently falling back.
     pub fn load(&mut self, face: PreparedFace, cx: &App) -> Result<Font, String> {
+        if let Some(outcome) = self.0.get(&face.family) {
+            return outcome.clone();
+        }
         let text_system = cx.text_system();
-        if !self.0.contains(&face.family) {
-            text_system
-                .add_fonts(vec![Cow::Owned(face.bytes)])
-                .map_err(|e| e.to_string())?;
-            self.0.insert(face.family.clone());
-        }
         let font = font(face.family.clone(), face.style);
-        let resolved = text_system.get_font_for_id(text_system.resolve_font(&font));
-        match resolved {
-            Some(found) if found.family == face.family => Ok(font),
-            _ => Err("the system text renderer could not load this face".into()),
-        }
+        let outcome = text_system
+            .add_fonts(vec![Cow::Owned(face.bytes)])
+            .map_err(|e| e.to_string())
+            .and_then(|()| {
+                let resolved = text_system.get_font_for_id(text_system.resolve_font(&font));
+                match resolved {
+                    Some(found) if found.family == face.family => Ok(font),
+                    _ => Err("the system text renderer could not load this face".into()),
+                }
+            });
+        self.0.insert(face.family, outcome.clone());
+        outcome
     }
+}
+
+/// One face of a family specimen: its style name and how it loaded.
+#[derive(Clone)]
+pub struct FamilyLine {
+    pub font_id: FontId,
+    pub style_name: String,
+    pub font: Result<Font, String>,
 }
 
 /// What the specimen area shows.
@@ -77,12 +95,14 @@ impl LoadedFonts {
 pub enum Specimen {
     /// Nothing is selected.
     None,
-    /// The face's bytes are being read; `request` identifies this load, so a
-    /// load that finishes after the selection changed is discarded.
+    /// The selection's bytes are being read; `request` identifies this load,
+    /// so a load that finishes after the selection changed is discarded.
     Loading {
-        font_id: FontId,
         request: u64,
     },
+    /// A selected face.
     Ready(Font),
     Unavailable(String),
+    /// A selected family: a line for each listed face.
+    Family(Vec<FamilyLine>),
 }
