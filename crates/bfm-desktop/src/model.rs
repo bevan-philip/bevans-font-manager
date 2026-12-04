@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use bfm_core::fontparse::normalize_comparison;
-use bfm_core::install::{InstallProgress, InstallResult};
+use bfm_core::install::{InstallProgress, InstallResult, InstalledSource};
 use bfm_core::library::{FileError, FontRow};
 use bfm_core::sysfonts::InstalledSet;
 use bfm_core::{FontFileId, FontId};
@@ -125,6 +125,15 @@ impl Knowledge {
 
     pub fn is_known(&self) -> bool {
         matches!(self, Knowledge::Known(_))
+    }
+
+    /// What an install should check against: what is known, so it need not
+    /// scan again, or a fresh scan when nothing is.
+    pub fn install_source(&self) -> InstalledSource {
+        match self {
+            Knowledge::Known(report) => InstalledSource::Known(report.installed.clone()),
+            Knowledge::Checking | Knowledge::Unavailable(_) => InstalledSource::Scan,
+        }
     }
 
     /// Takes in a finished scan. A failed scan keeps what an earlier one
@@ -865,6 +874,25 @@ mod tests {
         k.mark_installed([inter]);
         assert_eq!(k.state(inter), InstallState::Installed);
         assert_eq!(k.state(&rows()[0]), InstallState::NotInstalled);
+    }
+
+    #[test]
+    fn installs_reuse_known_states_and_scan_otherwise() {
+        let mut k = known(&[1]);
+        k.mark_installed([&rows()[2]]);
+        let Knowledge::Known(report) = &k else {
+            unreachable!()
+        };
+        // Faces marked installed since the scan count too.
+        assert_eq!(
+            k.install_source(),
+            InstalledSource::Known(report.installed.clone())
+        );
+        assert_eq!(Knowledge::Checking.install_source(), InstalledSource::Scan);
+        assert_eq!(
+            Knowledge::Unavailable("denied".into()).install_source(),
+            InstalledSource::Scan
+        );
     }
 
     #[test]

@@ -78,12 +78,26 @@ pub enum InstallError {
     },
 }
 
+/// Where install learns which faces are already installed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstalledSource {
+    /// A set the caller already has, such as an earlier scan's. If it is out
+    /// of date, a face may be written again: install filenames are stable, so
+    /// that overwrites the file and registry value instead of duplicating them.
+    Known(InstalledSet),
+    /// Scan every system font now.
+    Scan,
+}
+
 impl InstallEnv<'static> {
-    /// The real OS: discover the font locations, scan them, and register with
-    /// [`sysfonts::register_installed`].
-    pub fn system(cancel: &CancelToken) -> Result<Self, InstallError> {
+    /// The real OS: discover the font locations, take the installed set from
+    /// `source`, and register with [`sysfonts::register_installed`].
+    pub fn system(source: InstalledSource, cancel: &CancelToken) -> Result<Self, InstallError> {
         let locations = sysfonts::discover_locations()?;
-        let installed = sysfonts::scan(&locations, cancel)?.installed_set();
+        let installed = match source {
+            InstalledSource::Known(installed) => installed,
+            InstalledSource::Scan => sysfonts::scan(&locations, cancel)?.installed_set(),
+        };
         Ok(Self {
             locations,
             installed,

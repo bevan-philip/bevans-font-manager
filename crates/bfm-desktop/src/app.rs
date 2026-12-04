@@ -11,7 +11,9 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use bfm_core::backup::{self, Overwrite, WorkFactor};
-use bfm_core::install::{self, InstallEnv, InstallProgress, InstallResult, InstallTarget};
+use bfm_core::install::{
+    self, InstallEnv, InstallProgress, InstallResult, InstallTarget, InstalledSource,
+};
 use bfm_core::library::{self, FontRow};
 use bfm_core::sysfonts;
 use bfm_core::{CancelToken, FontFileId, FontId, SecretString};
@@ -878,15 +880,20 @@ impl AppView {
     }
 
     fn install(&mut self, target: InstallTarget, window: &mut Window, cx: &mut Context<Self>) {
+        let source = self.knowledge.install_source();
+        let message = match source {
+            InstalledSource::Known(_) => "Installing fonts...",
+            InstalledSource::Scan => "Checking installed fonts...",
+        };
         self.run_reporting(
-            "Checking installed fonts...",
+            message,
             move |library, cancel, progress| -> Result<InstallResult, String> {
                 library
                     .with(|db| {
                         install::install(
                             db.conn(),
                             &target,
-                            || InstallEnv::system(cancel),
+                            || InstallEnv::system(source, cancel),
                             progress,
                         )
                     })
