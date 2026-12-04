@@ -53,9 +53,13 @@ fn env<'a>(
             },
             installed,
             register,
+            announce: &|_| {},
         })
     }
 }
+
+/// Progress callback for tests that do not check progress.
+fn ignore(_: install::InstallProgress) {}
 
 fn rows(lib: &TestLibrary) -> Vec<FontRow> {
     library::list_fonts(lib.db.conn()).unwrap()
@@ -72,6 +76,7 @@ fn installs_every_face_of_a_collection() {
         lib.db.conn(),
         &InstallTarget::Files(vec![imported.font_file_id, FontFileId(77)]),
         env(&fake, InstalledSet::default(), &register),
+        &ignore,
     )
     .unwrap();
     assert_eq!(result.installed.len(), 2);
@@ -105,6 +110,7 @@ fn already_installed_faces_are_skipped() {
         lib.db.conn(),
         &InstallTarget::AllUninstalled,
         env(&fake, installed, &register),
+        &ignore,
     )
     .unwrap();
     assert_eq!(result.already_installed, [regular.font_id]);
@@ -123,6 +129,7 @@ fn reinstalling_overwrites_instead_of_duplicating() {
             lib.db.conn(),
             &InstallTarget::AllUninstalled,
             env(&fake, InstalledSet::default(), &register),
+            &ignore,
         )
         .unwrap();
     }
@@ -143,6 +150,7 @@ fn a_filtered_collection_face_installs_on_its_own() {
         lib.db.conn(),
         &InstallTarget::Faces(vec![bold.font_id, FontId(404)]),
         env(&fake, InstalledSet::default(), &register),
+        &ignore,
     )
     .unwrap();
     assert_eq!(result.installed, [bold.font_id]);
@@ -164,6 +172,7 @@ fn registration_failures_are_recorded() {
         lib.db.conn(),
         &InstallTarget::AllUninstalled,
         env(&fake, InstalledSet::default(), &failing),
+        &ignore,
     )
     .unwrap();
     assert!(result.installed.is_empty());
@@ -173,9 +182,12 @@ fn registration_failures_are_recorded() {
 #[test]
 fn nothing_to_install_does_not_build_the_environment() {
     let lib = TestLibrary::new();
-    let result = install::install(lib.db.conn(), &InstallTarget::Faces(vec![]), || {
-        panic!("the environment must not be built")
-    })
+    let result = install::install(
+        lib.db.conn(),
+        &InstallTarget::Faces(vec![]),
+        || panic!("the environment must not be built"),
+        &|_| panic!("nothing is written, so there is no progress"),
+    )
     .unwrap();
     assert_eq!(result, Default::default());
 }
@@ -190,6 +202,7 @@ fn a_missing_file_is_recorded_per_face() {
         lib.db.conn(),
         &InstallTarget::Files(vec![FontFileId(5)]),
         env(&fake, InstalledSet::default(), &register),
+        &ignore,
     )
     .unwrap();
     assert_eq!(result.not_found, [FontFileId(5)]);
@@ -197,4 +210,71 @@ fn a_missing_file_is_recorded_per_face() {
         !fake.install_dir.exists(),
         "the install directory is created lazily"
     );
+}
+
+#[test]
+fn running_apps_are_told_once_and_progress_counts_each_written_face() {
+    let mut lib = TestLibrary::new();
+    library::import_file(lib.db.conn_mut(), &fixture_path("go-regular-bold.ttc")).unwrap();
+    library::import_file(
+        lib.db.conn_mut(),
+        &fixture_path("typographic-family-precedence.ttf"),
+    )
+    .unwrap();
+    let all = rows(&lib);
+    let skipped = all.iter().find(|r| r.subfamily_name == "Bold").unwrap();
+    let fake = Fake::new(&lib);
+    let register = |p: &Path, n: &str| fake.register(p, n);
+    let announced = RefCell::new(Vec::new());
+    let announce = |dir: &Path| announced.borrow_mut().push(dir.to_path_buf());
+    let reports = RefCell::new(Vec::new());
+    let result = install::install(
+        lib.db.conn(),
+        &InstallTarget::AllUninstalled,
+        || {
+            Ok(InstallEnv {
+                locations: Locations {
+                    scan_dirs: vec![],
+                    install_dir: fake.install_dir.clone(),
+                },
+                installed: InstalledSet([skipped.key()].into_iter().collect()),
+                register: &register,
+                announce: &announce,
+            })
+        },
+        &|p| reports.borrow_mut().push((p.done, p.total)),
+    )
+    .unwrap();
+    let written = all.len() - 1;
+    assert_eq!(result.installed.len(), written);
+    assert_eq!(*announced.borrow(), std::slice::from_ref(&fake.install_dir));
+    let expected: Vec<_> = (0..=written).map(|done| (done, written)).collect();
+    assert_eq!(*reports.borrow(), expected);
+}
+
+#[test]
+fn nothing_is_announced_when_no_face_was_installed() {
+    let mut lib = TestLibrary::new();
+    library::import_file(lib.db.conn_mut(), &fixture_path("go-regular.ttf")).unwrap();
+    let fake = Fake::new(&lib);
+    let failing = |_: &Path, _: &str| Err("registry is read-only".to_string());
+    let announce = |_: &Path| panic!("a failed install must not be announced");
+    let result = install::install(
+        lib.db.conn(),
+        &InstallTarget::AllUninstalled,
+        || {
+            Ok(InstallEnv {
+                locations: Locations {
+                    scan_dirs: vec![],
+                    install_dir: fake.install_dir.clone(),
+                },
+                installed: InstalledSet::default(),
+                register: &failing,
+                announce: &announce,
+            })
+        },
+        &ignore,
+    )
+    .unwrap();
+    assert_eq!(result.failed.len(), 1);
 }

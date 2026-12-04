@@ -195,14 +195,28 @@ pub fn match_installed(rows: &[FontRow], installed: &InstalledSet) -> HashMap<Fo
 /// Registers a font file written into the install directory with the OS.
 ///
 /// - Windows: a value under `HKCU\...\Fonts` holding the absolute path, then
-///   (best effort) `AddFontResourceW` and a `WM_FONTCHANGE` broadcast.
-/// - Linux: (best effort) `fc-cache -f <dir>`.
-/// - macOS: nothing; `~/Library/Fonts` is watched by the OS.
+///   (best effort) `AddFontResourceW` for this session.
+/// - Linux and macOS: nothing; [`announce_installed`] does the work.
+///
+/// Running apps are told separately, once per batch, by
+/// [`announce_installed`]: each announcement makes every app reload its fonts.
 ///
 /// Never call this from tests: it changes real OS state. Install takes the
 /// registration step as a parameter so tests can replace it.
 pub fn register_installed(path: &Path, display_name: &str) -> Result<(), String> {
     platform::register(path, display_name)
+}
+
+/// Best effort: tells the OS and running apps that the fonts in
+/// `install_dir` changed. Called once after a batch of [`register_installed`].
+///
+/// - Windows: a `WM_FONTCHANGE` broadcast.
+/// - Linux: `fc-cache -f <install_dir>`.
+/// - macOS: nothing; `~/Library/Fonts` is watched by the OS.
+///
+/// Never call this from tests, for the same reason as [`register_installed`].
+pub fn announce_installed(install_dir: &Path) {
+    platform::announce(install_dir)
 }
 
 /// The suffix of the Windows registry value name.
@@ -236,18 +250,26 @@ mod platform {
         // resolved against %WINDIR%\Fonts, and DirectWrite drops the font.
         key.set_string(&value_name, path.to_string_lossy())
             .map_err(|e| format!("set fonts registry value: {e}"))?;
-        register_live_session(&path);
+        add_to_session(&path);
         Ok(())
     }
 
-    /// Best effort: make the font usable now and tell running apps. The
-    /// registry value alone already makes the font installed.
-    fn register_live_session(path: &Path) {
+    /// Best effort: make the font usable now. The registry value alone
+    /// already makes the font installed.
+    fn add_to_session(path: &Path) {
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
         // SAFETY: `wide` is a NUL-terminated UTF-16 string that outlives the
-        // call; the broadcast passes no pointers.
+        // call.
         unsafe {
             AddFontResourceW(wide.as_ptr());
+        }
+    }
+
+    /// The broadcast waits on each top-level window in turn, and every app
+    /// that receives it reloads its fonts, so it is sent once per batch.
+    pub fn announce(_install_dir: &Path) {
+        // SAFETY: the broadcast passes no pointers.
+        unsafe {
             let mut result = 0usize;
             SendMessageTimeoutW(
                 HWND_BROADCAST,
@@ -269,20 +291,23 @@ mod platform {
     pub fn register(_path: &Path, _display_name: &str) -> Result<(), String> {
         Ok(())
     }
+
+    pub fn announce(_install_dir: &Path) {}
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
 mod platform {
     use std::path::Path;
 
-    pub fn register(path: &Path, _display_name: &str) -> Result<(), String> {
-        if let Some(dir) = path.parent() {
-            let _ = std::process::Command::new("fc-cache")
-                .arg("-f")
-                .arg(dir)
-                .status();
-        }
+    pub fn register(_path: &Path, _display_name: &str) -> Result<(), String> {
         Ok(())
+    }
+
+    pub fn announce(install_dir: &Path) {
+        let _ = std::process::Command::new("fc-cache")
+            .arg("-f")
+            .arg(install_dir)
+            .status();
     }
 }
 

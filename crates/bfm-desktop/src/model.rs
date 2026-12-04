@@ -3,9 +3,10 @@
 //! Nothing here touches GPUI, the database or the file system.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::time::Duration;
 
 use bfm_core::fontparse::normalize_comparison;
-use bfm_core::install::InstallResult;
+use bfm_core::install::{InstallProgress, InstallResult};
 use bfm_core::library::{FileError, FontRow};
 use bfm_core::sysfonts::InstalledSet;
 use bfm_core::{FontFileId, FontId};
@@ -664,6 +665,52 @@ pub fn install_report(result: &InstallResult) -> (Vec<String>, String) {
     (failures, status)
 }
 
+/// The status line while faces are written: the count, then an estimate of
+/// the time left once a face has been written. `elapsed` is measured from the
+/// first report, after the system fonts were scanned.
+pub fn install_progress_status(progress: InstallProgress, elapsed: Duration) -> String {
+    let count = format!("Installing fonts: {} of {}", progress.done, progress.total);
+    match time_left(progress, elapsed) {
+        Some(left) => format!("{count}, {}", describe_time_left(left)),
+        None => format!("{count}..."),
+    }
+}
+
+/// The progress bar's value, from 0 to 100.
+pub fn install_percent(progress: InstallProgress) -> f32 {
+    if progress.total == 0 {
+        100.
+    } else {
+        progress.done as f32 / progress.total as f32 * 100.
+    }
+}
+
+/// The time left at the rate so far. None before the first face is written
+/// and once the last is.
+fn time_left(progress: InstallProgress, elapsed: Duration) -> Option<Duration> {
+    let InstallProgress { done, total } = progress;
+    if done == 0 || done >= total {
+        return None;
+    }
+    let remaining = u32::try_from(total - done).ok()?;
+    let per_face = elapsed / u32::try_from(done).ok()?;
+    Some(per_face * remaining)
+}
+
+fn describe_time_left(left: Duration) -> String {
+    match left.as_secs() {
+        0..60 => "less than a minute left".into(),
+        secs => {
+            let minutes = (secs + 30) / 60;
+            if minutes == 1 {
+                "about 1 minute left".into()
+            } else {
+                format!("about {minutes} minutes left")
+            }
+        }
+    }
+}
+
 /// At most 20 lines, then "...and N more errors". The full count is in the
 /// status line.
 pub fn failure_dialog_text(failures: &[String]) -> String {
@@ -1037,6 +1084,42 @@ mod tests {
         assert_eq!(text.lines().count(), 21);
         assert!(text.ends_with("...and 5 more errors"));
         assert_eq!(failure_dialog_text(&failures[..2]), "e0\ne1");
+    }
+
+    #[test]
+    fn install_progress_estimates_the_time_left_from_the_rate_so_far() {
+        let at = |done, total| InstallProgress { done, total };
+        assert_eq!(
+            install_progress_status(at(0, 40), Duration::ZERO),
+            "Installing fonts: 0 of 40..."
+        );
+        // 10 faces in 20 s leaves 30 faces, about 60 s.
+        assert_eq!(
+            install_progress_status(at(10, 40), Duration::from_secs(20)),
+            "Installing fonts: 10 of 40, about 1 minute left"
+        );
+        assert_eq!(
+            install_progress_status(at(10, 400), Duration::from_secs(20)),
+            "Installing fonts: 10 of 400, about 13 minutes left"
+        );
+        assert_eq!(
+            install_progress_status(at(39, 40), Duration::from_secs(20)),
+            "Installing fonts: 39 of 40, less than a minute left"
+        );
+        // The announcement to running apps follows the last face.
+        assert_eq!(
+            install_progress_status(at(40, 40), Duration::from_secs(20)),
+            "Installing fonts: 40 of 40..."
+        );
+    }
+
+    #[test]
+    fn install_percent_fills_the_bar() {
+        let at = |done, total| InstallProgress { done, total };
+        assert_eq!(install_percent(at(0, 8)), 0.);
+        assert_eq!(install_percent(at(2, 8)), 25.);
+        assert_eq!(install_percent(at(8, 8)), 100.);
+        assert_eq!(install_percent(at(0, 0)), 100.);
     }
 
     #[test]

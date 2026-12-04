@@ -8,16 +8,20 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::Instant;
 
 use bfm_core::backup::{self, Overwrite, WorkFactor};
-use bfm_core::install::{self, InstallEnv, InstallResult, InstallTarget};
+use bfm_core::install::{self, InstallEnv, InstallProgress, InstallResult, InstallTarget};
 use bfm_core::library::{self, FontRow};
 use bfm_core::sysfonts;
 use bfm_core::{CancelToken, FontFileId, FontId, SecretString};
+use futures::StreamExt as _;
+use futures::channel::mpsc;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::progress::Progress;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
@@ -64,7 +68,19 @@ pub fn init(cx: &mut App) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Activity {
     Idle,
-    Busy,
+    /// `progress` is `None` until an operation that reports progress sends
+    /// its first report; until then the status bar shows a spinner.
+    Busy {
+        progress: Option<Tracked>,
+    },
+}
+
+/// The latest progress report and when the first arrived, for the estimate
+/// of the time left.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Tracked {
+    started: Instant,
+    latest: InstallProgress,
 }
 
 /// The background scan of the system fonts. It runs beside library
@@ -211,7 +227,7 @@ impl AppView {
     }
 
     fn busy(&self) -> bool {
-        self.activity == Activity::Busy
+        matches!(self.activity, Activity::Busy { .. })
     }
 
     // Read-only views of the state, for the headless tests.
@@ -304,16 +320,53 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.run_reporting(
+            message,
+            move |library, cancel, _| work(library, cancel),
+            apply,
+            window,
+            cx,
+        );
+    }
+
+    /// [`Self::run`] for work that reports progress. Each report replaces
+    /// the status line and fills the status bar's progress bar.
+    fn run_reporting<T: Send + 'static>(
+        &mut self,
+        message: &'static str,
+        work: impl FnOnce(&Library, &CancelToken, &dyn Fn(InstallProgress)) -> T + Send + 'static,
+        apply: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.busy() || self.workers.cancel_token().is_cancelled() {
             return;
         }
-        self.activity = Activity::Busy;
+        self.activity = Activity::Busy { progress: None };
         self.status = message.into();
         cx.notify();
         let library = self.library.clone();
-        let result = self.workers.spawn(move |cancel| work(&library, cancel));
+        let (reporter, reports) = mpsc::unbounded();
+        let result = self.workers.spawn(move |cancel| {
+            work(&library, cancel, &|progress| {
+                // The receiver only goes away with the window.
+                let _ = reporter.unbounded_send(progress);
+            })
+        });
         let cancel = self.workers.cancel_token().clone();
         cx.spawn_in(window, async move |this, cx| {
+            // The reports end when the work does, since it owns the sender,
+            // so every report is shown before the result is applied. Reports
+            // that arrive together are applied as one.
+            let mut reports = reports.ready_chunks(256);
+            while let Some(batch) = reports.next().await {
+                let Some(&latest) = batch.last() else {
+                    continue;
+                };
+                if cancel.is_cancelled() || this.update(cx, |v, cx| v.report(latest, cx)).is_err() {
+                    return;
+                }
+            }
             let result = result.await;
             if cancel.is_cancelled() {
                 return;
@@ -329,6 +382,17 @@ impl AppView {
             .ok();
         })
         .detach();
+    }
+
+    /// Takes in a progress report from the running operation.
+    fn report(&mut self, latest: InstallProgress, cx: &mut Context<Self>) {
+        let Activity::Busy { progress } = &mut self.activity else {
+            return;
+        };
+        let started = progress.map_or_else(Instant::now, |tracked| tracked.started);
+        *progress = Some(Tracked { started, latest });
+        self.status = model::install_progress_status(latest, started.elapsed()).into();
+        cx.notify();
     }
 
     /// "Operation failed: …" in the status line and an error dialog.
@@ -814,11 +878,18 @@ impl AppView {
     }
 
     fn install(&mut self, target: InstallTarget, window: &mut Window, cx: &mut Context<Self>) {
-        self.run(
-            "Installing fonts...",
-            move |library, cancel| -> Result<InstallResult, String> {
+        self.run_reporting(
+            "Checking installed fonts...",
+            move |library, cancel, progress| -> Result<InstallResult, String> {
                 library
-                    .with(|db| install::install(db.conn(), &target, || InstallEnv::system(cancel)))
+                    .with(|db| {
+                        install::install(
+                            db.conn(),
+                            &target,
+                            || InstallEnv::system(cancel),
+                            progress,
+                        )
+                    })
                     .map_err(|e| e.to_string())?
                     .map_err(|e| e.to_string())
             },
@@ -1863,7 +1934,7 @@ impl AppView {
                     .min_w_0()
                     .gap_2()
                     .items_center()
-                    .when(self.busy(), |d| d.child(Spinner::new().xsmall()))
+                    .children(self.render_activity())
                     .child(
                         div()
                             .min_w_0()
@@ -1892,6 +1963,26 @@ impl AppView {
                     )
                     .tooltip(move |window, cx| Tooltip::new(path.clone()).build(window, cx)),
             )
+    }
+
+    /// Before the status line: a progress bar once the running operation has
+    /// reported progress, a spinner before then, nothing when idle.
+    fn render_activity(&self) -> Option<AnyElement> {
+        match self.activity {
+            Activity::Idle => None,
+            Activity::Busy { progress: None } => Some(Spinner::new().xsmall().into_any_element()),
+            Activity::Busy {
+                progress: Some(tracked),
+            } => Some(
+                Progress::new("operation-progress")
+                    .xsmall()
+                    .w(px(120.))
+                    .flex_shrink_0()
+                    .value(model::install_percent(tracked.latest))
+                    .accessibility_label("Install progress")
+                    .into_any_element(),
+            ),
+        }
     }
 
     /// The scan's progress or trouble, beside the library path.

@@ -43,11 +43,24 @@ pub struct InstallResult {
 /// The registration step: path of the written file and display name.
 pub type Register<'a> = &'a dyn Fn(&Path, &str) -> Result<(), String>;
 
+/// Tells the OS and running apps that fonts in the install directory changed.
+/// Called once per install, after every face is registered.
+pub type Announce<'a> = &'a dyn Fn(&Path);
+
 /// What install needs from the OS. Tests build one by hand.
 pub struct InstallEnv<'a> {
     pub locations: Locations,
     pub installed: InstalledSet,
     pub register: Register<'a>,
+    pub announce: Announce<'a>,
+}
+
+/// How many of the faces to write have been written, failures included.
+/// Reported once with `done == 0` before the first face, then after each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstallProgress {
+    pub done: usize,
+    pub total: usize,
 }
 
 #[derive(Debug, Error)]
@@ -75,6 +88,7 @@ impl InstallEnv<'static> {
             locations,
             installed,
             register: &sysfonts::register_installed,
+            announce: &sysfonts::announce_installed,
         })
     }
 }
@@ -139,11 +153,13 @@ pub fn plan(targets: Vec<FontRow>, installed: &InstalledSet) -> Vec<FaceAction> 
 }
 
 /// Installs `target`. `env` is only built when there is something to install,
-/// because building the real one scans every system font.
+/// because building the real one scans every system font. `progress` hears
+/// about each face written; it is not called when there is nothing to write.
 pub fn install<'a>(
     conn: &Connection,
     target: &InstallTarget,
     env: impl FnOnce() -> Result<InstallEnv<'a>, InstallError>,
+    progress: &dyn Fn(InstallProgress),
 ) -> Result<InstallResult, InstallError> {
     let rows = library::list_fonts(conn)?;
     let (targets, mut result) = select_targets(&rows, target);
@@ -151,24 +167,25 @@ pub fn install<'a>(
         return Ok(result);
     }
     let env = env()?;
-    let mut dir_ready = false;
+    let mut writes = Vec::new();
     for action in plan(targets, &env.installed) {
-        let row = match action {
-            FaceAction::AlreadyInstalled(id) => {
-                result.already_installed.push(id);
-                continue;
-            }
-            FaceAction::Write(row) => row,
-        };
-        if !dir_ready {
-            std::fs::create_dir_all(&env.locations.install_dir).map_err(|source| {
-                InstallError::CreateDir {
-                    path: env.locations.install_dir.clone(),
-                    source,
-                }
-            })?;
-            dir_ready = true;
+        match action {
+            FaceAction::AlreadyInstalled(id) => result.already_installed.push(id),
+            FaceAction::Write(row) => writes.push(row),
         }
+    }
+    if writes.is_empty() {
+        return Ok(result);
+    }
+    std::fs::create_dir_all(&env.locations.install_dir).map_err(|source| {
+        InstallError::CreateDir {
+            path: env.locations.install_dir.clone(),
+            source,
+        }
+    })?;
+    let total = writes.len();
+    progress(InstallProgress { done: 0, total });
+    for (ix, row) in writes.into_iter().enumerate() {
         match write_face(conn, &row, &env) {
             Ok(()) => result.installed.push(row.font_id),
             Err(message) => result.failed.push(InstallFailure {
@@ -176,6 +193,13 @@ pub fn install<'a>(
                 message,
             }),
         }
+        progress(InstallProgress {
+            done: ix + 1,
+            total,
+        });
+    }
+    if !result.installed.is_empty() {
+        (env.announce)(&env.locations.install_dir);
     }
     Ok(result)
 }
