@@ -16,7 +16,7 @@ path = "src/main.rs"
 [dependencies]
 bfm-core.workspace = true
 # gpui and gpui-component come only through the kit, exact-pinned.
-gpui-kit = "=0.9.0"
+gpui-kit = "=1.0.0"
 chrono = "0.4"
 futures = "0.3"
 hex.workspace = true
@@ -24,11 +24,11 @@ sha2.workspace = true
 thiserror.workspace = true
 
 [build-dependencies]
-# Embeds the Windows application icon; already in the tree via gpui-pre.
+# Embeds the Windows application icon; already in the tree via gpui.
 embed-resource = "3.0.12"
 
 [dev-dependencies]
-gpui-kit = { version = "=0.9.0", features = ["test-support"] }
+gpui-kit = { version = "=1.0.0", features = ["test-support"] }
 futures = "0.3"
 tempfile.workspace = true
 

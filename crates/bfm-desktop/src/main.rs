@@ -106,7 +106,9 @@ fn main() {
             match app_library {
                 Ok(library) => {
                     let options = window_options(TITLE, size(px(1120.), px(760.)), cx);
-                    gpui_kit::open_window(options, cx, move |window, cx| {
+                    // The window opens asynchronously; the app is no use without
+                    // it, so failing is fatal.
+                    let opened = gpui_kit::open_window(options, cx, move |window, cx| {
                         cx.new(|cx| {
                             AppView::new(
                                 library,
@@ -116,8 +118,11 @@ fn main() {
                                 cx,
                             )
                         })
+                    });
+                    cx.spawn(async move |_| {
+                        opened.await.expect("failed to open the main window");
                     })
-                    .expect("failed to open the main window");
+                    .detach();
                 }
                 Err(message) => {
                     let appearance = appearance::Store::system().load();
@@ -125,10 +130,13 @@ fn main() {
                     Theme::change(appearance.mode(system), None, cx);
                     let options =
                         window_options("Cannot open font library", size(px(640.), px(320.)), cx);
-                    gpui_kit::open_window(options, cx, move |_, cx| {
+                    let opened = gpui_kit::open_window(options, cx, move |_, cx| {
                         cx.new(|_| StartupError(message.into()))
+                    });
+                    cx.spawn(async move |_| {
+                        opened.await.expect("failed to open the error window");
                     })
-                    .expect("failed to open the error window");
+                    .detach();
                 }
             }
             cx.activate(true);
