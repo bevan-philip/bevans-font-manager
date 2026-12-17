@@ -44,7 +44,7 @@ use crate::model::{
 };
 use crate::passphrase::{Confirmation, PassphraseForm, Submit};
 use crate::specimen::{self, FamilyLine, LoadedFonts, Specimen};
-use crate::worker::{Library, Workers};
+use crate::worker::{Library, Outcome, Workers};
 
 gpui_kit::actions!(
     font_list,
@@ -349,12 +349,14 @@ impl AppView {
         cx.notify();
         let library = self.library.clone();
         let (reporter, reports) = mpsc::unbounded();
-        let result = self.workers.spawn(move |cancel| {
+        let Ok(result) = self.workers.spawn(move |cancel| {
             work(&library, cancel, &|progress| {
                 // The receiver only goes away with the window.
                 let _ = reporter.unbounded_send(progress);
             })
-        });
+        }) else {
+            return;
+        };
         let cancel = self.workers.cancel_token().clone();
         cx.spawn_in(window, async move |this, cx| {
             // The reports end when the work does, since it owns the sender,
@@ -369,15 +371,16 @@ impl AppView {
                     return;
                 }
             }
-            let result = result.await;
-            if cancel.is_cancelled() {
-                return;
-            }
+            let result = match result.await {
+                Outcome::Done(result) => Ok(result),
+                Outcome::Panicked => Err(()),
+                Outcome::ShutDown => return,
+            };
             this.update_in(cx, |view, window, cx| {
                 view.activity = Activity::Idle;
                 match result {
                     Ok(result) => apply(view, result, window, cx),
-                    Err(_) => view.fail("the operation stopped unexpectedly", window, cx),
+                    Err(()) => view.fail("the operation stopped unexpectedly", window, cx),
                 }
                 cx.notify();
             })
@@ -588,9 +591,11 @@ impl AppView {
         + 'static,
         cx: &mut Context<Self>,
     ) {
+        // Once the workers have shut down the window is closing, so the
+        // preview left loading is never seen.
         let request = self.begin_load(&faces);
         let library = self.library.clone();
-        let prepared = self.workers.spawn(move |_| {
+        let Ok(prepared) = self.workers.spawn(move |_| {
             library
                 .with(|db| {
                     faces
@@ -608,13 +613,15 @@ impl AppView {
                         .collect::<Vec<_>>()
                 })
                 .map_err(|e| e.to_string())
-        });
-        let cancel = self.workers.cancel_token().clone();
+        }) else {
+            return;
+        };
         cx.spawn(async move |this, cx| {
-            let prepared = prepared.await;
-            if cancel.is_cancelled() {
-                return;
-            }
+            let prepared = match prepared.await {
+                Outcome::Done(prepared) => prepared,
+                Outcome::Panicked => Err("the preview stopped unexpectedly".to_string()),
+                Outcome::ShutDown => return,
+            };
             this.update(cx, |view, cx| {
                 let current = matches!(
                     view.preview.specimen,
@@ -623,10 +630,7 @@ impl AppView {
                 if !current {
                     return;
                 }
-                let specimen = match prepared
-                    .map_err(|_| "the preview stopped unexpectedly".to_string())
-                    .and_then(|p| p)
-                {
+                let specimen = match prepared {
                     Ok(faces) => finish(view, faces, cx),
                     Err(e) => Specimen::Unavailable(e),
                 };
@@ -745,28 +749,24 @@ impl AppView {
     /// Scans the system fonts in the background and takes in the result,
     /// unless a later scan has started since.
     fn scan(&mut self, cx: &mut Context<Self>) {
-        if self.workers.cancel_token().is_cancelled() {
+        let Ok(result) = self.workers.spawn(scan_system) else {
             return;
-        }
+        };
         self.next_scan += 1;
         let request = self.next_scan;
         self.scan = ScanJob::Running { request };
         cx.notify();
-        let result = self.workers.spawn(scan_system);
-        let cancel = self.workers.cancel_token().clone();
         cx.spawn(async move |this, cx| {
-            let result = result.await;
-            if cancel.is_cancelled() {
-                return;
-            }
+            let result = match result.await {
+                Outcome::Done(scan) => scan,
+                Outcome::Panicked => Err("the scan stopped unexpectedly".to_string()),
+                Outcome::ShutDown => return,
+            };
             this.update(cx, |view, cx| {
                 if view.scan != (ScanJob::Running { request }) {
                     return;
                 }
                 view.scan = ScanJob::Idle;
-                let result = result
-                    .map_err(|_| "the scan stopped unexpectedly".to_string())
-                    .and_then(|scan| scan);
                 view.knowledge = std::mem::take(&mut view.knowledge).after_scan(result);
                 view.apply_filter(cx);
             })

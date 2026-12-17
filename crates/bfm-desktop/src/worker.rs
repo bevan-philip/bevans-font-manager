@@ -99,17 +99,49 @@ pub struct Workers {
     handles: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
 
+/// The workers have shut down, so no new work starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShutDown;
+
+/// How work spawned on the workers ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome<T> {
+    Done(T),
+    /// The thread panicked before producing a result.
+    Panicked,
+    /// The workers shut down while the work ran; its result is discarded.
+    ShutDown,
+}
+
 impl Workers {
     pub fn cancel_token(&self) -> &CancelToken {
         &self.cancel
     }
 
-    /// Runs `work` on a new thread. The receiver yields its result, or is
+    /// Runs `work` on a new thread and resolves to how it ended, or refuses
+    /// to start once the workers have shut down.
+    pub fn spawn<T, F>(
+        &self,
+        work: F,
+    ) -> Result<impl Future<Output = Outcome<T>> + use<T, F>, ShutDown>
+    where
+        T: Send + 'static,
+        F: FnOnce(&CancelToken) -> T + Send + 'static,
+    {
+        let result = self.start(work)?;
+        let cancel = self.cancel.clone();
+        Ok(async move { conclude(&cancel, result.await) })
+    }
+
+    /// Starts `work` on a new thread; the receiver yields its result, or is
     /// cancelled if the thread panics.
-    pub fn spawn<T: Send + 'static>(
+    fn start<T: Send + 'static>(
         &self,
         work: impl FnOnce(&CancelToken) -> T + Send + 'static,
-    ) -> oneshot::Receiver<T> {
+    ) -> Result<oneshot::Receiver<T>, ShutDown> {
+        if self.cancel.is_cancelled() {
+            return Err(ShutDown);
+        }
         let (sender, receiver) = oneshot::channel();
         let cancel = self.cancel.clone();
         let handle = std::thread::spawn(move || {
@@ -118,7 +150,7 @@ impl Workers {
         let mut handles = self.handles.lock().unwrap_or_else(PoisonError::into_inner);
         handles.retain(|h| !h.is_finished());
         handles.push(handle);
-        receiver
+        Ok(receiver)
     }
 
     /// Cancels outstanding work and waits for every thread to finish.
@@ -129,5 +161,49 @@ impl Workers {
         for handle in handles {
             let _ = handle.join();
         }
+    }
+}
+
+fn conclude<T>(cancel: &CancelToken, result: Result<T, oneshot::Canceled>) -> Outcome<T> {
+    match result {
+        _ if cancel.is_cancelled() => Outcome::ShutDown,
+        Ok(value) => Outcome::Done(value),
+        Err(oneshot::Canceled) => Outcome::Panicked,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::executor::block_on;
+
+    use super::*;
+
+    #[test]
+    fn work_resolves_to_its_result() {
+        let workers = Workers::default();
+        let job = workers.spawn(|_| 7).unwrap();
+        assert_eq!(block_on(job), Outcome::Done(7));
+    }
+
+    #[test]
+    fn a_panicking_thread_resolves_to_panicked() {
+        let workers = Workers::default();
+        let job = workers.spawn(|_| -> u8 { panic!("boom") }).unwrap();
+        assert_eq!(block_on(job), Outcome::Panicked);
+    }
+
+    #[test]
+    fn work_that_outlives_the_workers_is_discarded() {
+        let workers = Workers::default();
+        let job = workers.spawn(|_| 7).unwrap();
+        workers.shutdown();
+        assert_eq!(block_on(job), Outcome::ShutDown);
+    }
+
+    #[test]
+    fn no_work_starts_after_shutdown() {
+        let workers = Workers::default();
+        workers.shutdown();
+        assert!(workers.spawn(|_| 7).is_err());
     }
 }
