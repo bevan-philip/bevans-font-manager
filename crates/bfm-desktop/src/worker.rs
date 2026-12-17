@@ -11,7 +11,9 @@ use std::thread::JoinHandle;
 
 use bfm_core::CancelToken;
 use bfm_core::db::{self, Database, DbError};
-use futures::channel::oneshot;
+use futures::StreamExt as _;
+use futures::channel::{mpsc, oneshot};
+use futures::stream::ReadyChunks;
 
 /// The open library, or `Closed` while restore swaps the file (and after a
 /// failed reopen).
@@ -114,10 +116,6 @@ pub enum Outcome<T> {
 }
 
 impl Workers {
-    pub fn cancel_token(&self) -> &CancelToken {
-        &self.cancel
-    }
-
     /// Runs `work` on a new thread and resolves to how it ended, or refuses
     /// to start once the workers have shut down.
     pub fn spawn<T, F>(
@@ -131,6 +129,27 @@ impl Workers {
         let result = self.start(work)?;
         let cancel = self.cancel.clone();
         Ok(async move { conclude(&cancel, result.await) })
+    }
+
+    /// [`Self::spawn`] for work that reports progress as it runs.
+    pub fn spawn_reporting<P, T, F>(&self, work: F) -> Result<Reporting<P, T>, ShutDown>
+    where
+        P: Send + 'static,
+        T: Send + 'static,
+        F: FnOnce(&CancelToken, &dyn Fn(P)) -> T + Send + 'static,
+    {
+        let (reporter, reports) = mpsc::unbounded();
+        let result = self.start(move |cancel| {
+            work(cancel, &|progress| {
+                // The receiver only goes away with the `Reporting`.
+                let _ = reporter.unbounded_send(progress);
+            })
+        })?;
+        Ok(Reporting {
+            reports: reports.ready_chunks(256),
+            result,
+            cancel: self.cancel.clone(),
+        })
     }
 
     /// Starts `work` on a new thread; the receiver yields its result, or is
@@ -161,6 +180,38 @@ impl Workers {
         for handle in handles {
             let _ = handle.join();
         }
+    }
+}
+
+/// Running work that reports progress. Each [`Reporting::next`] takes it
+/// one step on, until it finishes.
+pub struct Reporting<P, T> {
+    reports: ReadyChunks<mpsc::UnboundedReceiver<P>>,
+    result: oneshot::Receiver<T>,
+    cancel: CancelToken,
+}
+
+pub enum Step<P, T> {
+    /// The latest of the reports that arrived together, and the work, still
+    /// running.
+    Progress(P, Reporting<P, T>),
+    Finished(Outcome<T>),
+}
+
+impl<P, T> Reporting<P, T> {
+    /// Waits for the next reports or the end of the work. The reports end
+    /// when the work does, since its thread owns their sender, so every
+    /// report comes before the outcome.
+    pub async fn next(mut self) -> Step<P, T> {
+        while let Some(mut batch) = self.reports.next().await {
+            if self.cancel.is_cancelled() {
+                return Step::Finished(Outcome::ShutDown);
+            }
+            if let Some(latest) = batch.pop() {
+                return Step::Progress(latest, self);
+            }
+        }
+        Step::Finished(conclude(&self.cancel, self.result.await))
     }
 }
 
@@ -200,10 +251,48 @@ mod tests {
         assert_eq!(block_on(job), Outcome::ShutDown);
     }
 
+    /// Runs `job` to the end, collecting what it reported on the way.
+    fn drive<P, T>(mut job: Reporting<P, T>) -> (Vec<P>, Outcome<T>) {
+        let mut reports = Vec::new();
+        loop {
+            match block_on(job.next()) {
+                Step::Progress(latest, rest) => {
+                    reports.push(latest);
+                    job = rest;
+                }
+                Step::Finished(outcome) => return (reports, outcome),
+            }
+        }
+    }
+
+    #[test]
+    fn reports_come_before_the_outcome_and_end_on_the_latest() {
+        let workers = Workers::default();
+        let job = workers
+            .spawn_reporting(|_, report| {
+                (1..=3).for_each(report);
+                "done"
+            })
+            .unwrap();
+        let (reports, outcome) = drive(job);
+        assert_eq!(reports.last(), Some(&3));
+        assert!(reports.is_sorted());
+        assert_eq!(outcome, Outcome::Done("done"));
+    }
+
+    #[test]
+    fn reporting_work_that_outlives_the_workers_is_discarded() {
+        let workers = Workers::default();
+        let job = workers.spawn_reporting(|_, report| report(1)).unwrap();
+        workers.shutdown();
+        assert_eq!(drive(job), (Vec::new(), Outcome::ShutDown));
+    }
+
     #[test]
     fn no_work_starts_after_shutdown() {
         let workers = Workers::default();
         workers.shutdown();
         assert!(workers.spawn(|_| 7).is_err());
+        assert!(workers.spawn_reporting(|_, _: &dyn Fn(u8)| 7).is_err());
     }
 }

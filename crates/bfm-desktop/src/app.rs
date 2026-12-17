@@ -17,8 +17,6 @@ use bfm_core::install::{
 use bfm_core::library::{self, FontRow};
 use bfm_core::sysfonts;
 use bfm_core::{CancelToken, FontFileId, FontId, SecretString};
-use futures::StreamExt as _;
-use futures::channel::mpsc;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
@@ -44,7 +42,7 @@ use crate::model::{
 };
 use crate::passphrase::{Confirmation, PassphraseForm, Submit};
 use crate::specimen::{self, FamilyLine, LoadedFonts, Specimen};
-use crate::worker::{Library, Outcome, Workers};
+use crate::worker::{Library, Outcome, Step, Workers};
 
 gpui_kit::actions!(
     font_list,
@@ -341,37 +339,32 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.busy() || self.workers.cancel_token().is_cancelled() {
+        if self.busy() {
             return;
         }
+        let library = self.library.clone();
+        let Ok(mut job) = self
+            .workers
+            .spawn_reporting(move |cancel, report| work(&library, cancel, report))
+        else {
+            return;
+        };
         self.activity = Activity::Busy { progress: None };
         self.status = message.into();
         cx.notify();
-        let library = self.library.clone();
-        let (reporter, reports) = mpsc::unbounded();
-        let Ok(result) = self.workers.spawn(move |cancel| {
-            work(&library, cancel, &|progress| {
-                // The receiver only goes away with the window.
-                let _ = reporter.unbounded_send(progress);
-            })
-        }) else {
-            return;
-        };
-        let cancel = self.workers.cancel_token().clone();
         cx.spawn_in(window, async move |this, cx| {
-            // The reports end when the work does, since it owns the sender,
-            // so every report is shown before the result is applied. Reports
-            // that arrive together are applied as one.
-            let mut reports = reports.ready_chunks(256);
-            while let Some(batch) = reports.next().await {
-                let Some(&latest) = batch.last() else {
-                    continue;
-                };
-                if cancel.is_cancelled() || this.update(cx, |v, cx| v.report(latest, cx)).is_err() {
-                    return;
+            let outcome = loop {
+                match job.next().await {
+                    Step::Progress(latest, rest) => {
+                        if this.update(cx, |v, cx| v.report(latest, cx)).is_err() {
+                            return;
+                        }
+                        job = rest;
+                    }
+                    Step::Finished(outcome) => break outcome,
                 }
-            }
-            let result = match result.await {
+            };
+            let result = match outcome {
                 Outcome::Done(result) => Ok(result),
                 Outcome::Panicked => Err(()),
                 Outcome::ShutDown => return,
