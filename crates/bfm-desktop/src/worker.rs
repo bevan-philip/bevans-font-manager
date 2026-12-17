@@ -175,11 +175,20 @@ impl Workers {
     /// Cancels outstanding work and waits for every thread to finish.
     pub fn shutdown(&self) {
         self.cancel.cancel();
+        self.wait_idle();
+    }
+
+    /// Waits for every thread started so far to finish, without cancelling
+    /// it, so a test can wait for exactly the work it started. Returns
+    /// whether there was a thread to wait for.
+    pub fn wait_idle(&self) -> bool {
         let handles =
             std::mem::take(&mut *self.handles.lock().unwrap_or_else(PoisonError::into_inner));
+        let waited = !handles.is_empty();
         for handle in handles {
             let _ = handle.join();
         }
+        waited
     }
 }
 
@@ -286,6 +295,16 @@ mod tests {
         let job = workers.spawn_reporting(|_, report| report(1)).unwrap();
         workers.shutdown();
         assert_eq!(drive(job), (Vec::new(), Outcome::ShutDown));
+    }
+
+    #[test]
+    fn waiting_for_idle_joins_the_running_work_and_leaves_it_be() {
+        let workers = Workers::default();
+        assert!(!workers.wait_idle());
+        let job = workers.spawn(|cancel| cancel.is_cancelled()).unwrap();
+        assert!(workers.wait_idle());
+        assert!(!workers.wait_idle());
+        assert_eq!(block_on(job), Outcome::Done(false));
     }
 
     #[test]

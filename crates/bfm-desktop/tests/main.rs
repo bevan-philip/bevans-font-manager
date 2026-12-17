@@ -4,7 +4,6 @@
 //! layer's tests cover it with an injected registration step.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use bfm_core::SecretString;
 use bfm_core::db;
@@ -23,26 +22,32 @@ fn fixture(name: &str) -> PathBuf {
 }
 
 /// Runs the UI until `done` holds. Library work runs on worker threads the
-/// test scheduler does not drive, so this polls.
-fn settle(cx: &mut VisualTestContext, mut done: impl FnMut(&mut VisualTestContext) -> bool) {
-    let start = Instant::now();
+/// test scheduler does not drive, so between UI runs this waits for them to
+/// finish; work they hand back to the UI may start more.
+fn settle(
+    cx: &mut VisualTestContext,
+    workers: &Workers,
+    mut done: impl FnMut(&mut VisualTestContext) -> bool,
+) {
     loop {
         cx.run_until_parked();
         if done(cx) {
             return;
         }
-        assert!(start.elapsed() < Duration::from_secs(60), "timed out");
-        std::thread::sleep(Duration::from_millis(10));
+        assert!(
+            workers.wait_idle(),
+            "nothing is left to run, and still not done"
+        );
     }
 }
 
-fn idle(cx: &mut VisualTestContext, view: &Entity<AppView>) {
-    settle(cx, |cx| view.read_with(cx, |v, _| !v.is_busy()));
+fn idle(cx: &mut VisualTestContext, workers: &Workers, view: &Entity<AppView>) {
+    settle(cx, workers, |cx| view.read_with(cx, |v, _| !v.is_busy()));
 }
 
 /// Waits for library work and the background system font scan.
-fn idle_and_scanned(cx: &mut VisualTestContext, view: &Entity<AppView>) {
-    settle(cx, |cx| {
+fn idle_and_scanned(cx: &mut VisualTestContext, workers: &Workers, view: &Entity<AppView>) {
+    settle(cx, workers, |cx| {
         view.read_with(cx, |v, _| !v.is_busy() && !v.is_scanning())
     });
 }
@@ -75,7 +80,7 @@ fn open(cx: &mut TestAppContext) -> (Harness, Entity<AppView>, &mut VisualTestCo
     let view = root.read_with(cx, |root, _| {
         root.view().clone().downcast::<AppView>().unwrap()
     });
-    idle_and_scanned(cx, &view);
+    idle_and_scanned(cx, &workers, &view);
     (
         Harness {
             _dir: dir,
@@ -93,16 +98,21 @@ fn visible_faces(view: &AppView) -> usize {
     view.families().iter().map(|f| f.faces.len()).sum()
 }
 
-fn specimen_settled(cx: &mut VisualTestContext, view: &Entity<AppView>) {
-    settle(cx, |cx| {
+fn specimen_settled(cx: &mut VisualTestContext, workers: &Workers, view: &Entity<AppView>) {
+    settle(cx, workers, |cx| {
         view.read_with(cx, |v, _| !matches!(v.specimen(), Specimen::Loading { .. }))
     });
 }
 
-fn import(cx: &mut VisualTestContext, view: &Entity<AppView>, paths: &[PathBuf]) {
+fn import(
+    cx: &mut VisualTestContext,
+    workers: &Workers,
+    view: &Entity<AppView>,
+    paths: &[PathBuf],
+) {
     let paths = paths.to_vec();
     view.update_in(cx, |v, window, cx| v.import_paths(paths, window, cx));
-    idle(cx, view);
+    idle(cx, workers, view);
 }
 
 #[gpui_kit::test]
@@ -119,6 +129,7 @@ fn an_empty_library_then_imports_select_and_search(cx: &mut TestAppContext) {
 
     import(
         cx,
+        &harness.workers,
         &view,
         &[
             fixture("go-regular-bold.ttc"),
@@ -142,7 +153,7 @@ fn an_empty_library_then_imports_select_and_search(cx: &mut TestAppContext) {
 
     // A family's specimen has a line for each face, regular before bold.
     view.update(cx, |v, cx| v.select_index(1, cx));
-    specimen_settled(cx, &view);
+    specimen_settled(cx, &harness.workers, &view);
     view.read_with(cx, |v, _| {
         let Specimen::Family(lines) = v.specimen() else {
             panic!("expected a family specimen");
@@ -157,7 +168,7 @@ fn an_empty_library_then_imports_select_and_search(cx: &mut TestAppContext) {
     view.update(cx, |v, cx| v.toggle_family(go.clone(), cx));
     view.read_with(cx, |v, _| assert_eq!(v.items().len(), 4));
     view.update(cx, |v, cx| v.select_index(3, cx));
-    specimen_settled(cx, &view);
+    specimen_settled(cx, &harness.workers, &view);
     view.read_with(cx, |v, _| {
         let selected = v.selected_face().unwrap();
         assert_eq!(
@@ -231,9 +242,10 @@ fn appearance_switches_the_theme_and_is_saved(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn duplicate_imports_are_skipped(cx: &mut TestAppContext) {
     let (harness, view, cx) = open(cx);
-    import(cx, &view, &[fixture("go-regular.ttf")]);
+    import(cx, &harness.workers, &view, &[fixture("go-regular.ttf")]);
     import(
         cx,
+        &harness.workers,
         &view,
         &[
             fixture("go-regular.ttf"),
@@ -256,6 +268,7 @@ fn delete_removes_the_file(cx: &mut TestAppContext) {
     let (harness, view, cx) = open(cx);
     import(
         cx,
+        &harness.workers,
         &view,
         &[
             fixture("go-regular-bold.ttc"),
@@ -270,7 +283,7 @@ fn delete_removes_the_file(cx: &mut TestAppContext) {
             .font_file_id
     });
     view.update_in(cx, |v, window, cx| v.delete_files(vec![file], window, cx));
-    idle(cx, &view);
+    idle(cx, &harness.workers, &view);
     view.read_with(cx, |v, _| {
         assert_eq!(v.rows().len(), 1);
         assert_eq!(v.status(), "Font file removed from the library.");
@@ -281,7 +294,12 @@ fn delete_removes_the_file(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn backup_round_trip_wrong_passphrase_and_overwrite_protection(cx: &mut TestAppContext) {
     let (harness, view, cx) = open(cx);
-    import(cx, &view, &[fixture("go-regular-bold.ttc")]);
+    import(
+        cx,
+        &harness.workers,
+        &view,
+        &[fixture("go-regular-bold.ttc")],
+    );
     let archive = harness.db_path.with_file_name("backup.db.age");
     let secret = || SecretString::from("correct horse".to_string());
 
@@ -289,7 +307,7 @@ fn backup_round_trip_wrong_passphrase_and_overwrite_protection(cx: &mut TestAppC
     view.update_in(cx, |v, window, cx| {
         v.export_backup(target, secret(), window, cx)
     });
-    idle(cx, &view);
+    idle(cx, &harness.workers, &view);
     view.read_with(cx, |v, _| {
         assert!(
             v.status().starts_with("Encrypted backup exported to"),
@@ -303,7 +321,7 @@ fn backup_round_trip_wrong_passphrase_and_overwrite_protection(cx: &mut TestAppC
     view.update_in(cx, |v, window, cx| {
         v.export_backup(target, secret(), window, cx)
     });
-    idle(cx, &view);
+    idle(cx, &harness.workers, &view);
     view.read_with(cx, |v, _| {
         assert!(
             v.status().starts_with("Operation failed:"),
@@ -313,12 +331,17 @@ fn backup_round_trip_wrong_passphrase_and_overwrite_protection(cx: &mut TestAppC
     });
 
     // Change the library, then a wrong passphrase leaves it usable and unchanged.
-    import(cx, &view, &[fixture("typographic-family-precedence.ttf")]);
+    import(
+        cx,
+        &harness.workers,
+        &view,
+        &[fixture("typographic-family-precedence.ttf")],
+    );
     let source = archive.clone();
     view.update_in(cx, |v, window, cx| {
         v.import_backup(source, SecretString::from("wrong".to_string()), window, cx)
     });
-    idle(cx, &view);
+    idle(cx, &harness.workers, &view);
     view.read_with(cx, |v, _| {
         assert!(
             v.status()
@@ -334,7 +357,7 @@ fn backup_round_trip_wrong_passphrase_and_overwrite_protection(cx: &mut TestAppC
     view.update_in(cx, |v, window, cx| {
         v.import_backup(source, secret(), window, cx)
     });
-    idle(cx, &view);
+    idle(cx, &harness.workers, &view);
     view.read_with(cx, |v, _| {
         assert!(
             v.status()
@@ -365,7 +388,12 @@ fn the_system_fonts_are_scanned_on_open_and_on_refresh(cx: &mut TestAppContext) 
         );
     });
 
-    import(cx, &view, &[fixture("go-regular-bold.ttc")]);
+    import(
+        cx,
+        &harness.workers,
+        &view,
+        &[fixture("go-regular-bold.ttc")],
+    );
     view.read_with(cx, |v, _| {
         // Imported after the scan, yet every face has a known state.
         assert!(
@@ -387,7 +415,7 @@ fn the_system_fonts_are_scanned_on_open_and_on_refresh(cx: &mut TestAppContext) 
 
     view.update_in(cx, |v, window, cx| v.reload(window, cx));
     view.read_with(cx, |v, _| assert!(v.is_scanning()));
-    idle_and_scanned(cx, &view);
+    idle_and_scanned(cx, &harness.workers, &view);
     view.read_with(cx, |v, _| assert!(v.knowledge().is_known()));
     harness.workers.shutdown();
 }
