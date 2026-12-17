@@ -2099,13 +2099,13 @@ struct DetailHeader {
     delete: &'static str,
 }
 
-/// A dropdown item that runs `action` on the view.
-fn menu_item(
-    view: &WeakEntity<AppView>,
+/// A dropdown item that runs `action` on `view`.
+fn menu_item<V: 'static>(
+    view: &WeakEntity<V>,
     label: impl Into<SharedString>,
     icon: IconName,
     disabled: bool,
-    action: fn(&mut AppView, &mut Window, &mut Context<AppView>),
+    action: fn(&mut V, &mut Window, &mut Context<V>),
 ) -> PopupMenuItem {
     let view = view.clone();
     PopupMenuItem::new(label)
