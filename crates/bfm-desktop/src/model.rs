@@ -791,6 +791,7 @@ mod tests {
             full_name: Some(format!("{family} {subfamily}")),
             postscript_name: Some(format!("{family}-{subfamily}")),
             font_file_id: FontFileId(id),
+            file_sha256: String::new(),
             format,
             collection_index: 0,
             style: Default::default(),

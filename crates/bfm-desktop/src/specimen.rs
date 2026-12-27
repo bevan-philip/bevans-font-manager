@@ -2,18 +2,17 @@
 //!
 //! GPUI draws text by family name only, and fonts it has loaded can never be
 //! removed. So each face is extracted, renamed to a family no other face can
-//! have (`bfm-` plus a hash of its bytes, which also keeps specimens correct
-//! after a restore reuses IDs), loaded once per process, and drawn with its
-//! own weight and style.
+//! have (`bfm-`, its file's hash and its index in the file, which stays
+//! correct after a delete or restore reuses IDs), loaded once per process, and
+//! drawn with its own weight and style.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
 
 use bfm_core::FontId;
-use bfm_core::fontparse::{self, FaceStyle};
-use bfm_core::sfnt;
+use bfm_core::fontparse::FaceStyle;
+use bfm_core::library::{FaceReader, FontRow};
 use gpui_kit::{App, Font, FontFeatures, FontStyle, FontWeight, SharedString};
-use sha2::{Digest, Sha256};
 
 /// A face ready to load: renamed bytes and how to ask for it.
 pub struct PreparedFace {
@@ -22,14 +21,22 @@ pub struct PreparedFace {
     pub bytes: Vec<u8>,
 }
 
-/// Pure: standalone face bytes to a renamed face. Runs off the UI thread.
-pub fn prepare(face: &[u8]) -> Result<PreparedFace, String> {
-    let digest = hex::encode(Sha256::digest(face));
-    let family = format!("bfm-{}", &digest[..16]);
-    let bytes = sfnt::rename_face(face, &family).map_err(|e| e.to_string())?;
+/// The synthetic family of a library face, the same for as long as its file's
+/// bytes are.
+pub fn family(row: &FontRow) -> SharedString {
+    let digest = row.file_sha256.get(..16).unwrap_or(&row.file_sha256);
+    format!("bfm-{digest}-{}", row.collection_index).into()
+}
+
+/// Reads and renames a face. Runs off the UI thread.
+pub fn prepare(reader: &mut FaceReader<'_>, row: &FontRow) -> Result<PreparedFace, String> {
+    let family = family(row);
+    let bytes = reader
+        .renamed_face(row.font_file_id, row.collection_index, &family)
+        .map_err(|e| e.to_string())?;
     Ok(PreparedFace {
-        family: family.into(),
-        style: fontparse::face_style(face),
+        family,
+        style: row.style,
         bytes,
     })
 }

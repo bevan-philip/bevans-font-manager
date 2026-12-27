@@ -27,6 +27,9 @@ pub struct FontRow {
     pub full_name: Option<String>,
     pub postscript_name: Option<String>,
     pub font_file_id: FontFileId,
+    /// The hex SHA-256 of the file. With the collection index it identifies
+    /// the face's bytes, which IDs do not: SQLite reuses them.
+    pub file_sha256: String,
     pub format: FontFormat,
     pub collection_index: u32,
     pub style: FaceStyle,
@@ -381,6 +384,7 @@ pub fn list_fonts(conn: &Connection) -> Result<Vec<FontRow>, rusqlite::Error> {
                 width: row.get(9)?,
                 italic: row.get(10)?,
             },
+            file_sha256: row.get(11)?,
         })
     })?;
     rows.collect()
@@ -444,13 +448,30 @@ impl<'conn> FaceReader<'conn> {
         file: FontFileId,
         collection_index: u32,
     ) -> Result<Vec<u8>, FaceDataError> {
+        let stored = self.load(file, collection_index)?;
+        Ok(sfnt::extract_face(stored, collection_index)?.into_owned())
+    }
+
+    /// [`Self::face`] with the names replaced by the synthetic `family`.
+    pub fn renamed_face(
+        &mut self,
+        file: FontFileId,
+        collection_index: u32,
+        family: &str,
+    ) -> Result<Vec<u8>, FaceDataError> {
+        let stored = self.load(file, collection_index)?;
+        Ok(sfnt::extract_renamed(stored, collection_index, family)?)
+    }
+
+    /// The bytes of `file` with at least this face loaded.
+    fn load(&mut self, file: FontFileId, collection_index: u32) -> Result<&[u8], FaceDataError> {
         let stored = match self.open.take() {
             Some((id, stored)) if id == file => stored,
             _ => open_stored(self.conn, file)?,
         };
         let (_, stored) = self.open.insert((file, stored));
         stored.load_face(collection_index)?;
-        Ok(sfnt::extract_face(stored.bytes(), collection_index)?.into_owned())
+        Ok(stored.bytes())
     }
 }
 

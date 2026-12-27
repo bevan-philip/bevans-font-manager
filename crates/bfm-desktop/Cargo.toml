@@ -19,8 +19,6 @@ bfm-core.workspace = true
 gpui-kit = "=1.0.0"
 chrono = "0.4"
 futures = "0.3"
-hex.workspace = true
-sha2.workspace = true
 thiserror.workspace = true
 
 [build-dependencies]

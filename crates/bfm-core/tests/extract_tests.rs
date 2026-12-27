@@ -74,8 +74,7 @@ fn face_data_on_a_broken_database_is_an_error() {
 #[test]
 fn renamed_faces_carry_only_the_synthetic_family() {
     let ttc = fixture("go-regular-bold.ttc");
-    let bold = sfnt::extract_face(&ttc, 1).unwrap();
-    let renamed = sfnt::rename_face(&bold, "bfm-0123456789abcdef").unwrap();
+    let renamed = sfnt::extract_renamed(&ttc, 1, "bfm-0123456789abcdef").unwrap();
     assert_valid_standalone(&renamed);
     let parsed = fontparse::parse(&renamed).unwrap();
     let names = &parsed.faces[0].names;
@@ -98,5 +97,8 @@ fn renamed_faces_carry_only_the_synthetic_family() {
                 .any(|r| r.platform_id == platform && r.name_id == 16)
         );
     }
-    assert!(sfnt::rename_face(&ttc, "x").is_err());
+    // A standalone copy of the face renames to the same bytes.
+    let bold = sfnt::extract_face(&ttc, 1).unwrap();
+    assert!(sfnt::extract_renamed(&bold, 0, "bfm-0123456789abcdef").unwrap() == renamed);
+    assert!(sfnt::extract_renamed(&ttc, 2, "x").is_err());
 }

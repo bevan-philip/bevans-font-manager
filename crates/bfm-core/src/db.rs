@@ -173,7 +173,8 @@ pub mod sql {
     pub const LIST_FONTS: &str = "
         SELECT fonts.id, fonts.family_name, fonts.subfamily_name, fonts.full_name,
                fonts.postscript_name, font_files.id, font_files.format,
-               font_file_faces.collection_index, fonts.weight, fonts.width, fonts.italic
+               font_file_faces.collection_index, fonts.weight, fonts.width, fonts.italic,
+               font_files.sha256
         FROM fonts
         JOIN font_file_faces ON font_file_faces.font_id = fonts.id
         JOIN font_files ON font_files.id = font_file_faces.font_file_id

@@ -581,10 +581,7 @@ impl AppView {
                     faces
                         .into_iter()
                         .map(|row| {
-                            let face = reader
-                                .face(row.font_file_id, row.collection_index)
-                                .map_err(|e| e.to_string())
-                                .and_then(|face| specimen::prepare(&face));
+                            let face = specimen::prepare(&mut reader, &row);
                             (row, face)
                         })
                         .collect::<Vec<_>>()

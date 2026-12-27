@@ -311,15 +311,18 @@ fn align4(n: usize) -> usize {
     (n + 3) & !3
 }
 
-/// Rewrites the `name` table of a standalone face so that it carries only the
-/// synthetic `family`, with subfamily `Regular`. Every other table is
-/// kept verbatim. The input must not be a collection.
-pub fn rename_face(face: &[u8], family: &str) -> Result<Vec<u8>, SfntError> {
-    if is_collection(face) {
-        return Err(SfntError::UnsupportedHeader);
-    }
-    face_offsets(face)?;
-    let directory = table_directory(face, 0)?;
+/// Returns a standalone font for the face at `index` whose `name` table
+/// carries only the synthetic `family`, with subfamily `Regular`. Every other
+/// table is kept verbatim. The index of a file that is not a collection is
+/// ignored, as in [`extract_face`].
+pub fn extract_renamed(data: &[u8], index: u32, family: &str) -> Result<Vec<u8>, SfntError> {
+    let base = if is_collection(data) {
+        face_offset(data, index)?
+    } else {
+        face_offsets(data)?;
+        0
+    };
+    let directory = table_directory(data, base)?;
     let name = synthetic_name_table(family);
     let mut tables: Vec<OutputTable<'_>> = directory
         .records
@@ -328,7 +331,7 @@ pub fn rename_face(face: &[u8], family: &str) -> Result<Vec<u8>, SfntError> {
         .map(|record| OutputTable {
             tag: record.tag,
             checksum: record.checksum,
-            bytes: Cow::Borrowed(record.bytes(face)),
+            bytes: Cow::Borrowed(record.bytes(data)),
         })
         .collect();
     tables.push(OutputTable {

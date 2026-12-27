@@ -284,6 +284,7 @@ mod tests {
             full_name: None,
             postscript_name: None,
             font_file_id: FontFileId(file),
+            file_sha256: String::new(),
             format: FontFormat::Ttf,
             collection_index: 0,
             style: Default::default(),
