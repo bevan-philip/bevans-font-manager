@@ -9,7 +9,7 @@ use bfm_core::SecretString;
 use bfm_core::db;
 use bfm_desktop::app::{self, AppView};
 use bfm_desktop::appearance::{self, Appearance};
-use bfm_desktop::model::{InstallState, Scope, Selection};
+use bfm_desktop::model::{self, InstallState, Scope, Selection};
 use bfm_desktop::specimen::Specimen;
 use bfm_desktop::worker::{Library, Workers};
 use gpui_kit::component::{ActiveTheme as _, Root};
@@ -98,6 +98,12 @@ fn visible_faces(view: &AppView) -> usize {
     view.families().iter().map(|f| f.faces.len()).sum()
 }
 
+/// The stored counts are the ones the current rows and knowledge give.
+fn assert_counts_current(view: &AppView) {
+    let current = model::scope_counts(view.rows(), view.knowledge());
+    assert_eq!(view.scope_counts(), current);
+}
+
 fn specimen_settled(cx: &mut VisualTestContext, workers: &Workers, view: &Entity<AppView>) {
     settle(cx, workers, |cx| {
         view.read_with(cx, |v, _| !matches!(v.specimen(), Specimen::Loading { .. }))
@@ -142,6 +148,7 @@ fn an_empty_library_then_imports_select_and_search(cx: &mut TestAppContext) {
             "Imported 2 files; skipped 0 duplicates; 0 errors."
         );
         assert_eq!(v.rows().len(), 3);
+        assert_counts_current(v);
         // Two families, collapsed; the first is selected.
         let names: Vec<_> = v.families().iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, ["Foo", "Go"]);
@@ -309,6 +316,7 @@ fn delete_removes_the_file(cx: &mut TestAppContext) {
     view.read_with(cx, |v, _| {
         assert_eq!(v.rows().len(), 1);
         assert_eq!(v.status(), "Font file removed from the library.");
+        assert_counts_current(v);
     });
     harness.workers.shutdown();
 }
@@ -391,6 +399,7 @@ fn backup_round_trip_wrong_passphrase_and_overwrite_protection(cx: &mut TestAppC
         // Install states are matched by name, so a restore needs no rescan.
         assert!(v.knowledge().is_known());
         assert!(!v.is_scanning());
+        assert_counts_current(v);
     });
     assert!(harness.db_path.with_file_name("fonts.db.bak").exists());
     harness.workers.shutdown();
@@ -438,6 +447,9 @@ fn the_system_fonts_are_scanned_on_open_and_on_refresh(cx: &mut TestAppContext) 
     view.update_in(cx, |v, window, cx| v.reload(window, cx));
     view.read_with(cx, |v, _| assert!(v.is_scanning()));
     idle_and_scanned(cx, &harness.workers, &view);
-    view.read_with(cx, |v, _| assert!(v.knowledge().is_known()));
+    view.read_with(cx, |v, _| {
+        assert!(v.knowledge().is_known());
+        assert_counts_current(v);
+    });
     harness.workers.shutdown();
 }

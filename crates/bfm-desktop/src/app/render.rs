@@ -184,15 +184,17 @@ impl AppView {
 
     fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let counts = model::scope_counts(&self.rows, &self.knowledge);
         let known = self.knowledge.is_known();
-        let scope_buttons = Scope::ALL.into_iter().zip(counts).map(|(scope, count)| {
-            Button::new(SharedString::from(format!("scope-{}", scope.label())))
-                .label(model::scope_label(scope, count, known))
-                .small()
-                .selected(self.scope == scope)
-                .disabled(scope != Scope::All && !known)
-        });
+        let scope_buttons = Scope::ALL
+            .into_iter()
+            .zip(self.scope_counts)
+            .map(|(scope, count)| {
+                Button::new(SharedString::from(format!("scope-{}", scope.label())))
+                    .label(model::scope_label(scope, count, known))
+                    .small()
+                    .selected(self.scope == scope)
+                    .disabled(scope != Scope::All && !known)
+            });
         let list: AnyElement = if self.items.is_empty() {
             v_flex()
                 .size_full()

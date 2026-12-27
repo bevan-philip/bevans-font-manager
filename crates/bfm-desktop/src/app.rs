@@ -100,6 +100,9 @@ pub struct AppView {
     library: Library,
     workers: Workers,
     rows: Vec<FontRow>,
+    /// How many of `rows` each scope would show. Like `families`, set by
+    /// `apply_filter`, which follows every change to `rows` or `knowledge`.
+    scope_counts: [usize; 3],
     /// The rows the search and scope keep, grouped by family.
     families: Vec<Family>,
     expanded: HashSet<FamilyKey>,
@@ -178,6 +181,7 @@ impl AppView {
             library,
             workers,
             rows: Vec::new(),
+            scope_counts: [0; 3],
             families: Vec::new(),
             expanded: HashSet::new(),
             items: Vec::new(),
@@ -224,6 +228,10 @@ impl AppView {
 
     pub fn families(&self) -> &[Family] {
         &self.families
+    }
+
+    pub fn scope_counts(&self) -> [usize; 3] {
+        self.scope_counts
     }
 
     pub fn items(&self) -> &[ListItem] {
@@ -443,6 +451,7 @@ impl AppView {
         let query = self.search.read(cx).value();
         let rows = model::filter_rows(&self.rows, &query, self.scope, &self.knowledge);
         self.families = model::group_families(rows);
+        self.scope_counts = model::scope_counts(&self.rows, &self.knowledge);
         self.relist(cx);
     }
 
