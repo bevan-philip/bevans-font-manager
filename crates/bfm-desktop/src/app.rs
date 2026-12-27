@@ -13,7 +13,7 @@ use bfm_core::backup::{self, Overwrite, WorkFactor};
 use bfm_core::install::{
     self, InstallEnv, InstallProgress, InstallResult, InstallTarget, InstalledSource,
 };
-use bfm_core::library::{self, FontRow};
+use bfm_core::library::{self, FaceReader, FontRow};
 use bfm_core::sysfonts;
 use bfm_core::{CancelToken, FontFileId, FontId, SecretString};
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
@@ -576,17 +576,15 @@ impl AppView {
         let library = self.library.clone();
         let Ok(prepared) = self.workers.spawn(move |_| {
             library
-                .with(|db| {
+                .read(|conn| {
+                    let mut reader = FaceReader::new(conn);
                     faces
                         .into_iter()
                         .map(|row| {
-                            let face = library::face_data(
-                                db.conn(),
-                                row.font_file_id,
-                                row.collection_index,
-                            )
-                            .map_err(|e| e.to_string())
-                            .and_then(|face| specimen::prepare(&face));
+                            let face = reader
+                                .face(row.font_file_id, row.collection_index)
+                                .map_err(|e| e.to_string())
+                                .and_then(|face| specimen::prepare(&face));
                             (row, face)
                         })
                         .collect::<Vec<_>>()

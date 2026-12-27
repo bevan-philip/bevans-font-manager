@@ -8,7 +8,8 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{Connection, Transaction};
+pub use rusqlite::Connection;
+use rusqlite::Transaction;
 use thiserror::Error;
 
 use crate::fontparse;

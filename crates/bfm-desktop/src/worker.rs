@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 
 use bfm_core::CancelToken;
-use bfm_core::db::{self, Database, DbError};
+use bfm_core::db::{self, Connection, Database, DbError};
 use futures::StreamExt as _;
 use futures::channel::{mpsc, oneshot};
 use futures::stream::ReadyChunks;
@@ -31,6 +31,12 @@ pub struct Library {
 #[derive(Debug, thiserror::Error)]
 #[error("the font library is not open")]
 pub struct LibraryClosed;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ReadError {
+    #[error(transparent)]
+    Closed(#[from] LibraryClosed),
+}
 
 impl Library {
     pub fn new(database: Database) -> Self {
@@ -55,6 +61,11 @@ impl Library {
             LibraryState::Open(database) => Ok(work(database)),
             LibraryState::Closed => Err(LibraryClosed),
         }
+    }
+
+    /// Runs `work` with a connection that only reads.
+    pub fn read<T>(&self, work: impl FnOnce(&Connection) -> T) -> Result<T, ReadError> {
+        Ok(self.with(|database| work(database.conn()))?)
     }
 
     /// Closes the connection and runs `swap` while no one can use it, then

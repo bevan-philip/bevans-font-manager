@@ -11,7 +11,7 @@ use rusqlite::Connection;
 use thiserror::Error;
 
 use crate::ids::{CancelToken, FontFileId, FontId};
-use crate::library::{self, FontRow};
+use crate::library::{self, FaceReader, FontRow};
 use crate::sysfonts::{self, InstalledSet, LocationError, Locations, ScanError};
 
 /// What to install.
@@ -198,9 +198,10 @@ pub fn install<'a>(
         }
     })?;
     let total = writes.len();
+    let mut reader = FaceReader::new(conn);
     progress(InstallProgress { done: 0, total });
     for (ix, row) in writes.into_iter().enumerate() {
-        match write_face(conn, &row, &env) {
+        match write_face(&mut reader, &row, &env) {
             Ok(()) => result.installed.push(row.font_id),
             Err(message) => result.failed.push(InstallFailure {
                 font_id: row.font_id,
@@ -218,8 +219,13 @@ pub fn install<'a>(
     Ok(result)
 }
 
-fn write_face(conn: &Connection, row: &FontRow, env: &InstallEnv<'_>) -> Result<(), String> {
-    let data = library::face_data(conn, row.font_file_id, row.collection_index)
+fn write_face(
+    reader: &mut FaceReader<'_>,
+    row: &FontRow,
+    env: &InstallEnv<'_>,
+) -> Result<(), String> {
+    let data = reader
+        .face(row.font_file_id, row.collection_index)
         .map_err(|e| e.to_string())?;
     let path = env.locations.install_dir.join(install_filename(row, &data));
     std::fs::write(&path, &data).map_err(|e| e.to_string())?;

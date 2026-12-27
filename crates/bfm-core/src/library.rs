@@ -419,6 +419,26 @@ pub enum FaceDataError {
     Db(#[from] rusqlite::Error),
 }
 
+/// Reads faces out of the library one after another.
+pub struct FaceReader<'conn> {
+    conn: &'conn Connection,
+}
+
+impl<'conn> FaceReader<'conn> {
+    pub fn new(conn: &'conn Connection) -> Self {
+        Self { conn }
+    }
+
+    /// See [`face_data`].
+    pub fn face(
+        &mut self,
+        file: FontFileId,
+        collection_index: u32,
+    ) -> Result<Vec<u8>, FaceDataError> {
+        face_data(self.conn, file, collection_index)
+    }
+}
+
 /// The standalone bytes of one face: the stored file, or the face extracted
 /// from a collection.
 pub fn face_data(

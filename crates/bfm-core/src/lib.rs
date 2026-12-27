@@ -9,6 +9,7 @@ pub mod ids;
 pub mod install;
 pub mod library;
 pub mod sfnt;
+pub mod sparse;
 pub mod sysfonts;
 
 pub use age::secrecy::SecretString;
