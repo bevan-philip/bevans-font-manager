@@ -798,7 +798,7 @@ dependencies = [
  "hex",
  "read-fonts 0.40.2",
  "rusqlite",
- "sha2 0.10.9",
+ "sha2 0.11.2",
  "tempfile",
  "thiserror 2.0.21",
  "walkdir",
@@ -816,8 +816,6 @@ dependencies = [
  "embed-resource",
  "futures",
  "gpui-kit",
- "hex",
- "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
 ]

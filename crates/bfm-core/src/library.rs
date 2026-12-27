@@ -7,7 +7,8 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::blob::Blob;
+use rusqlite::{Connection, DatabaseName, OptionalExtension, Transaction, TransactionBehavior};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -15,6 +16,7 @@ use crate::db::sql;
 use crate::fontparse::{self, FaceKey, FaceStyle, FontFormat, ParseError, ParsedFace};
 use crate::ids::{CancelToken, Cancelled, FontFileId, FontId};
 use crate::sfnt::{self, SfntError};
+use crate::sparse::SparseFile;
 
 /// The row every front end works with. Never carries font bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,6 +27,9 @@ pub struct FontRow {
     pub full_name: Option<String>,
     pub postscript_name: Option<String>,
     pub font_file_id: FontFileId,
+    /// The hex SHA-256 of the file. With the collection index it identifies
+    /// the face's bytes, which IDs do not: SQLite reuses them.
+    pub file_sha256: String,
     pub format: FontFormat,
     pub collection_index: u32,
     pub style: FaceStyle,
@@ -138,18 +143,18 @@ pub fn import_file(conn: &mut Connection, path: &Path) -> Result<Imported, Impor
 }
 
 fn store(tx: &Transaction<'_>, prepared: &PreparedImport) -> Result<Imported, ImportError> {
+    // Cached: a folder import runs all of these for every file.
     let existing: Option<i64> = tx
-        .query_row(sql::GET_FONT_FILE_BY_SHA256, [&prepared.sha256], |row| {
-            row.get(0)
-        })
+        .prepare_cached(sql::GET_FONT_FILE_BY_SHA256)?
+        .query_row([&prepared.sha256], |row| row.get(0))
         .optional()?;
     if existing.is_some() {
         return Err(ImportError::DuplicateFile(prepared.path.clone()));
     }
+    let mut find_font = tx.prepare_cached(sql::GET_FONT_BY_NORMALIZED_NAMES)?;
     for face in &prepared.faces {
-        let existing: Option<i64> = tx
+        let existing: Option<i64> = find_font
             .query_row(
-                sql::GET_FONT_BY_NORMALIZED_NAMES,
                 (
                     fontparse::normalize_comparison(&face.names.family),
                     fontparse::normalize_comparison(&face.names.subfamily),
@@ -165,8 +170,7 @@ fn store(tx: &Transaction<'_>, prepared: &PreparedImport) -> Result<Imported, Im
         }
     }
 
-    let file_id: i64 = tx.query_row(
-        sql::CREATE_FONT_FILE,
+    let file_id: i64 = tx.prepare_cached(sql::CREATE_FONT_FILE)?.query_row(
         (
             &prepared.sha256,
             &prepared.original_filename,
@@ -178,13 +182,14 @@ fn store(tx: &Transaction<'_>, prepared: &PreparedImport) -> Result<Imported, Im
         |row| row.get(0),
     )?;
 
-    let mut insert_name = tx.prepare(sql::CREATE_FONT_NAME)?;
+    let mut insert_font = tx.prepare_cached(sql::CREATE_FONT)?;
+    let mut insert_face = tx.prepare_cached(sql::CREATE_FONT_FILE_FACE)?;
+    let mut insert_name = tx.prepare_cached(sql::CREATE_FONT_NAME)?;
     for face in &prepared.faces {
         let names = &face.names;
         let normalized_optional =
             |value: &Option<String>| value.as_deref().map(fontparse::normalize_comparison);
-        let font_id: i64 = tx.query_row(
-            sql::CREATE_FONT,
+        let font_id: i64 = insert_font.query_row(
             rusqlite::params![
                 names.family,
                 names.subfamily,
@@ -205,10 +210,7 @@ fn store(tx: &Transaction<'_>, prepared: &PreparedImport) -> Result<Imported, Im
             ],
             |row| row.get(0),
         )?;
-        tx.execute(
-            sql::CREATE_FONT_FILE_FACE,
-            (file_id, font_id, face.collection_index as i64),
-        )?;
+        insert_face.execute((file_id, font_id, face.collection_index as i64))?;
         for record in &face.raw_names {
             insert_name.execute((
                 font_id,
@@ -379,6 +381,7 @@ pub fn list_fonts(conn: &Connection) -> Result<Vec<FontRow>, rusqlite::Error> {
                 width: row.get(9)?,
                 italic: row.get(10)?,
             },
+            file_sha256: row.get(11)?,
         })
     })?;
     rows.collect()
@@ -417,24 +420,73 @@ pub enum FaceDataError {
     Sfnt(#[from] SfntError),
     #[error(transparent)]
     Db(#[from] rusqlite::Error),
+    #[error("read font file: {0}")]
+    Read(#[from] std::io::Error),
 }
 
-/// The standalone bytes of one face: the stored file, or the face extracted
-/// from a collection.
+/// Reads faces out of the library one after another.
+///
+/// It keeps the last file open, so consecutive faces of a collection read
+/// their shared parts once, and it reads nothing a face does not use.
+pub struct FaceReader<'conn> {
+    conn: &'conn Connection,
+    open: Option<(FontFileId, SparseFile<Blob<'conn>>)>,
+}
+
+impl<'conn> FaceReader<'conn> {
+    pub fn new(conn: &'conn Connection) -> Self {
+        Self { conn, open: None }
+    }
+
+    /// The standalone bytes of one face: the stored file, or the face
+    /// extracted from a collection.
+    pub fn face(
+        &mut self,
+        file: FontFileId,
+        collection_index: u32,
+    ) -> Result<Vec<u8>, FaceDataError> {
+        let stored = self.load(file, collection_index)?;
+        Ok(sfnt::extract_face(stored, collection_index)?.into_owned())
+    }
+
+    /// [`Self::face`] with the names replaced by the synthetic `family`.
+    pub fn renamed_face(
+        &mut self,
+        file: FontFileId,
+        collection_index: u32,
+        family: &str,
+    ) -> Result<Vec<u8>, FaceDataError> {
+        let stored = self.load(file, collection_index)?;
+        Ok(sfnt::extract_renamed(stored, collection_index, family)?)
+    }
+
+    /// The bytes of `file` with at least this face loaded.
+    fn load(&mut self, file: FontFileId, collection_index: u32) -> Result<&[u8], FaceDataError> {
+        let stored = match self.open.take() {
+            Some((id, stored)) if id == file => stored,
+            _ => open_stored(self.conn, file)?,
+        };
+        let (_, stored) = self.open.insert((file, stored));
+        stored.load_face(collection_index)?;
+        Ok(stored.bytes())
+    }
+}
+
+fn open_stored(conn: &Connection, file: FontFileId) -> Result<SparseFile<Blob<'_>>, FaceDataError> {
+    // Opening a BLOB of a missing row fails with a generic error.
+    conn.prepare_cached(sql::GET_FONT_FILE_ID)?
+        .query_row([file], |_| Ok(()))
+        .optional()?
+        .ok_or(FaceDataError::FileNotFound(file))?;
+    let blob = conn.blob_open(DatabaseName::Main, "font_files", "data", file.0, true)?;
+    Ok(SparseFile::open(blob)?)
+}
+
+/// [`FaceReader::face`] for a single face.
 pub fn face_data(
     conn: &Connection,
     file: FontFileId,
     collection_index: u32,
 ) -> Result<Vec<u8>, FaceDataError> {
-    let data: Vec<u8> = conn
-        .query_row(sql::GET_FONT_FILE_DATA, [file], |row| row.get(0))
-        .optional()?
-        .ok_or(FaceDataError::FileNotFound(file))?;
-    if sfnt::is_collection(&data) {
-        Ok(sfnt::extract_face(&data, collection_index)?.into_owned())
-    } else {
-        // Rejects data too short to be a font, as for a collection.
-        sfnt::extract_face(&data, collection_index)?;
-        Ok(data)
-    }
+    FaceReader::new(conn).face(file, collection_index)
 }

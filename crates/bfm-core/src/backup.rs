@@ -106,6 +106,30 @@ pub fn create(
     }
     std::fs::create_dir_all(parent_dir(dest)).map_err(io_error("create backup folder"))?;
 
+    // Calibrates the default work factor by timing itself, so it runs before
+    // anything competes for the CPU and could make it settle for less.
+    let recipient = recipient(passphrase, work_factor);
+    // Deriving the key takes a second or more and needs nothing from the
+    // snapshot, so it runs beside it.
+    let (snapshot, encryptor) = std::thread::scope(|scope| {
+        let encryptor = scope.spawn(|| encryptor(&recipient));
+        let snapshot = checked_snapshot(database);
+        let encryptor = encryptor
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        Ok::<_, BackupError>((snapshot?, encryptor?))
+    })?;
+    let plaintext_bytes = file_size(&snapshot)?;
+    encrypt_file(&snapshot, dest, encryptor)?;
+    drop(snapshot);
+    Ok(BackupResult {
+        dest_path: dest.to_path_buf(),
+        plaintext_bytes,
+        encrypted_bytes: file_size(dest)?,
+    })
+}
+
+fn checked_snapshot(database: &Database) -> Result<tempfile::TempPath, BackupError> {
     let snapshot = vacuum_into(database)?;
     check_integrity(&snapshot).map_err(|e| match e {
         BackupError::Integrity(m) => {
@@ -113,14 +137,21 @@ pub fn create(
         }
         other => other,
     })?;
-    let plaintext_bytes = file_size(&snapshot)?;
-    encrypt_file(&snapshot, dest, passphrase, work_factor)?;
-    drop(snapshot);
-    Ok(BackupResult {
-        dest_path: dest.to_path_buf(),
-        plaintext_bytes,
-        encrypted_bytes: file_size(dest)?,
-    })
+    Ok(snapshot)
+}
+
+fn recipient(passphrase: &SecretString, work_factor: WorkFactor) -> age::scrypt::Recipient {
+    let mut recipient = age::scrypt::Recipient::new(passphrase.clone());
+    if let WorkFactor::Fixed(log_n) = work_factor {
+        recipient.set_work_factor(log_n);
+    }
+    recipient
+}
+
+/// Derives the key from the passphrase, which is slow by design.
+fn encryptor(recipient: &age::scrypt::Recipient) -> Result<age::Encryptor, BackupError> {
+    age::Encryptor::with_recipients(std::iter::once(recipient as &dyn age::Recipient))
+        .map_err(|e| BackupError::Encrypt(e.to_string()))
 }
 
 /// Snapshots the database beside itself, never in the destination directory
@@ -175,20 +206,7 @@ impl Drop for RemoveOnDrop {
 
 /// Encrypts into `<dest>.part`, syncs it, then renames it into place, so an
 /// interrupted backup never leaves a file that looks complete.
-fn encrypt_file(
-    src: &Path,
-    dest: &Path,
-    passphrase: &SecretString,
-    work_factor: WorkFactor,
-) -> Result<(), BackupError> {
-    let mut recipient = age::scrypt::Recipient::new(passphrase.clone());
-    if let WorkFactor::Fixed(log_n) = work_factor {
-        recipient.set_work_factor(log_n);
-    }
-    let encryptor =
-        age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
-            .map_err(|e| BackupError::Encrypt(e.to_string()))?;
-
+fn encrypt_file(src: &Path, dest: &Path, encryptor: age::Encryptor) -> Result<(), BackupError> {
     let mut part_path = dest.as_os_str().to_owned();
     part_path.push(".part");
     let part_path = PathBuf::from(part_path);

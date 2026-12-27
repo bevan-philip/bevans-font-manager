@@ -123,6 +123,48 @@ pub fn face_offsets(data: &[u8]) -> Result<Vec<u32>, SfntError> {
     }
 }
 
+/// The offset of one face's table directory in a collection. The other faces'
+/// offsets are not looked at.
+pub fn face_offset(collection: &[u8], index: u32) -> Result<u32, SfntError> {
+    if collection.len() < 12 {
+        return Err(SfntError::TooShort);
+    }
+    let count = be_u32(collection, 8);
+    if index >= count {
+        return Err(SfntError::IndexOutOfRange { index, count });
+    }
+    let offset_at = 12 + index as usize * 4;
+    if offset_at + 4 > collection.len() {
+        return Err(SfntError::TruncatedOffsets);
+    }
+    Ok(be_u32(collection, offset_at))
+}
+
+/// How many bytes at the start of a file [`face_offsets`] reads, as its first
+/// 12 bytes declare. May be more than the file holds.
+pub fn header_len(data: &[u8]) -> usize {
+    if data.len() >= 12 && is_collection(data) {
+        (be_u32(data, 8) as usize)
+            .saturating_mul(4)
+            .saturating_add(12)
+    } else {
+        12
+    }
+}
+
+/// The part of a table directory before its records.
+pub const DIRECTORY_HEADER_LEN: usize = 12;
+
+/// How many bytes at `base` [`table_directory`] reads, as the directory's
+/// header declares. May be more than the file holds.
+pub fn directory_len(data: &[u8], base: u32) -> usize {
+    let count_at = base as usize + 4;
+    if count_at + 2 > data.len() {
+        return DIRECTORY_HEADER_LEN;
+    }
+    DIRECTORY_HEADER_LEN + be_u16(data, count_at) as usize * 16
+}
+
 /// Reads the table directory at `base`, bounds-checking the directory and
 /// every table against the file length.
 pub fn table_directory(data: &[u8], base: u32) -> Result<TableDirectory, SfntError> {
@@ -176,15 +218,7 @@ pub fn extract_face(data: &[u8], index: u32) -> Result<Cow<'_, [u8]>, SfntError>
     if !is_collection(data) {
         return Ok(Cow::Borrowed(data));
     }
-    let count = be_u32(data, 8);
-    if index >= count {
-        return Err(SfntError::IndexOutOfRange { index, count });
-    }
-    let offset_at = 12 + index as usize * 4;
-    if offset_at + 4 > data.len() {
-        return Err(SfntError::TruncatedOffsets);
-    }
-    let base = be_u32(data, offset_at);
+    let base = face_offset(data, index)?;
     let directory = table_directory(data, base)?;
     let tables = directory
         .records
@@ -266,10 +300,12 @@ pub fn directory_sizing(count: usize) -> (u16, u16, u16) {
 /// The sfnt checksum: the sum of big-endian u32 words, with the last partial
 /// word zero-padded.
 pub fn checksum(data: &[u8]) -> u32 {
-    data.chunks(4).fold(0u32, |sum, chunk| {
-        let mut word = [0u8; 4];
-        word[..chunk.len()].copy_from_slice(chunk);
-        sum.wrapping_add(u32::from_be_bytes(word))
+    // Whole words apart from the tail, so the loop vectorises.
+    let (words, tail) = data.as_chunks::<4>();
+    let mut last = [0u8; 4];
+    last[..tail.len()].copy_from_slice(tail);
+    words.iter().chain([&last]).fold(0u32, |sum, word| {
+        sum.wrapping_add(u32::from_be_bytes(*word))
     })
 }
 
@@ -277,15 +313,18 @@ fn align4(n: usize) -> usize {
     (n + 3) & !3
 }
 
-/// Rewrites the `name` table of a standalone face so that it carries only the
-/// synthetic `family`, with subfamily `Regular`. Every other table is
-/// kept verbatim. The input must not be a collection.
-pub fn rename_face(face: &[u8], family: &str) -> Result<Vec<u8>, SfntError> {
-    if is_collection(face) {
-        return Err(SfntError::UnsupportedHeader);
-    }
-    face_offsets(face)?;
-    let directory = table_directory(face, 0)?;
+/// Returns a standalone font for the face at `index` whose `name` table
+/// carries only the synthetic `family`, with subfamily `Regular`. Every other
+/// table is kept verbatim. The index of a file that is not a collection is
+/// ignored, as in [`extract_face`].
+pub fn extract_renamed(data: &[u8], index: u32, family: &str) -> Result<Vec<u8>, SfntError> {
+    let base = if is_collection(data) {
+        face_offset(data, index)?
+    } else {
+        face_offsets(data)?;
+        0
+    };
+    let directory = table_directory(data, base)?;
     let name = synthetic_name_table(family);
     let mut tables: Vec<OutputTable<'_>> = directory
         .records
@@ -294,7 +333,7 @@ pub fn rename_face(face: &[u8], family: &str) -> Result<Vec<u8>, SfntError> {
         .map(|record| OutputTable {
             tag: record.tag,
             checksum: record.checksum,
-            bytes: Cow::Borrowed(record.bytes(face)),
+            bytes: Cow::Borrowed(record.bytes(data)),
         })
         .collect();
     tables.push(OutputTable {
@@ -387,6 +426,8 @@ mod tests {
     fn checksum_pads_the_last_word() {
         assert_eq!(checksum(&[0, 0, 0, 1, 0, 0, 0, 2]), 3);
         assert_eq!(checksum(&[1]), 0x0100_0000);
+        assert_eq!(checksum(&[0, 0, 0, 1, 0, 2, 3]), 0x0002_0301);
+        assert_eq!(checksum(&[]), 0);
     }
 
     #[test]

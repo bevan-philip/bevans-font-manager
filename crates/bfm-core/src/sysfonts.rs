@@ -2,13 +2,15 @@
 //! newly written font file is registered.
 
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
-use crate::fontparse::{self, FaceKey};
+use crate::fontparse::{self, FaceKey, ParsedFile};
 use crate::ids::{CancelToken, Cancelled, FontId};
 use crate::library::{FileError, FontRow, font_files_under};
+use crate::sparse::SparseFile;
 
 /// Where the OS keeps fonts. `install_dir` is always one of `scan_dirs`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,7 +143,7 @@ pub enum ScanError {
 }
 
 /// Parses every supported file under the scan directories with the import
-/// parser. Missing directories are skipped; unreadable or unparseable files
+/// parser, reading only the parts of each file it looks at. Missing directories are skipped; unreadable or unparseable files
 /// are recorded and do not stop the walk.
 pub fn scan(locations: &Locations, cancel: &CancelToken) -> Result<ScanResult, ScanError> {
     let mut result = ScanResult::default();
@@ -164,10 +166,7 @@ pub fn scan(locations: &Locations, cancel: &CancelToken) -> Result<ScanResult, S
                     continue;
                 }
             };
-            let parsed = std::fs::read(&path)
-                .map_err(|e| e.to_string())
-                .and_then(|data| fontparse::parse(&data).map_err(|e| e.to_string()));
-            match parsed {
+            match parse_names(&path) {
                 Ok(parsed) => {
                     result
                         .faces
@@ -183,6 +182,17 @@ pub fn scan(locations: &Locations, cancel: &CancelToken) -> Result<ScanResult, S
         }
     }
     Ok(result)
+}
+
+/// Parses the file at `path`, reading only what the parser looks at.
+fn parse_names(path: &Path) -> Result<ParsedFile, String> {
+    let read = || {
+        let mut file = SparseFile::open(File::open(path)?)?;
+        file.load_names()?;
+        Ok(file)
+    };
+    let file = read().map_err(|e: std::io::Error| e.to_string())?;
+    fontparse::parse(file.bytes()).map_err(|e| e.to_string())
 }
 
 /// Whether each library face is installed, by name (not bytes). Pure.

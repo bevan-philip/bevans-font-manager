@@ -12,7 +12,6 @@ use gpui_kit::component::progress::Progress;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::slider::Slider;
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
@@ -24,6 +23,7 @@ use gpui_kit::*;
 use crate::appearance::Appearance;
 use crate::model::{self, Badge, EmptyState, ListItem, SamplePreset, ScanNote, Scope, Selection};
 use crate::specimen::Specimen;
+use crate::spinner::spinner;
 
 use super::{Activity, AppView, CONTEXT, CollapseFamily, ExpandFamily, SelectNext, SelectPrevious};
 
@@ -184,15 +184,17 @@ impl AppView {
 
     fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let counts = model::scope_counts(&self.rows, &self.knowledge);
         let known = self.knowledge.is_known();
-        let scope_buttons = Scope::ALL.into_iter().zip(counts).map(|(scope, count)| {
-            Button::new(SharedString::from(format!("scope-{}", scope.label())))
-                .label(model::scope_label(scope, count, known))
-                .small()
-                .selected(self.scope == scope)
-                .disabled(scope != Scope::All && !known)
-        });
+        let scope_buttons = Scope::ALL
+            .into_iter()
+            .zip(self.scope_counts)
+            .map(|(scope, count)| {
+                Button::new(SharedString::from(format!("scope-{}", scope.label())))
+                    .label(model::scope_label(scope, count, known))
+                    .small()
+                    .selected(self.scope == scope)
+                    .disabled(scope != Scope::All && !known)
+            });
         let list: AnyElement = if self.items.is_empty() {
             v_flex()
                 .size_full()
@@ -558,7 +560,7 @@ impl AppView {
                 .items_center()
                 .text_sm()
                 .text_color(theme.muted_foreground)
-                .child(Spinner::new().small())
+                .child(spinner(px(14.), theme.muted_foreground))
                 .child("Loading preview…")
                 .into_any_element(),
             Specimen::None => div().into_any_element(),
@@ -703,7 +705,7 @@ impl AppView {
                     .min_w_0()
                     .gap_2()
                     .items_center()
-                    .children(self.render_activity())
+                    .children(self.render_activity(cx))
                     .child(
                         div()
                             .min_w_0()
@@ -736,10 +738,12 @@ impl AppView {
 
     /// Before the status line: a progress bar once the running operation has
     /// reported progress, a spinner before then, nothing when idle.
-    fn render_activity(&self) -> Option<AnyElement> {
+    fn render_activity(&self, cx: &Context<Self>) -> Option<AnyElement> {
         match self.activity {
             Activity::Idle => None,
-            Activity::Busy { progress: None } => Some(Spinner::new().xsmall().into_any_element()),
+            Activity::Busy { progress: None } => {
+                Some(spinner(px(12.), cx.theme().foreground).into_any_element())
+            }
             Activity::Busy {
                 progress: Some(tracked),
             } => Some(
@@ -759,7 +763,7 @@ impl AppView {
         let note = ScanNote::of(&self.knowledge, self.is_scanning())?;
         let theme = cx.theme();
         let lead = match note {
-            ScanNote::Checking => Spinner::new().xsmall().into_any_element(),
+            ScanNote::Checking => spinner(px(12.), theme.muted_foreground).into_any_element(),
             ScanNote::Unreadable(_) | ScanNote::Failed(_) => Icon::new(IconName::TriangleAlert)
                 .xsmall()
                 .text_color(theme.warning)

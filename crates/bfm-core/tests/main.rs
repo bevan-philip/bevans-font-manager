@@ -10,3 +10,4 @@ mod install_tests;
 mod migration_tests;
 mod parse_tests;
 mod scan_tests;
+mod sparse_tests;

@@ -8,7 +8,8 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{Connection, Transaction};
+pub use rusqlite::Connection;
+use rusqlite::{OpenFlags, Transaction};
 use thiserror::Error;
 
 use crate::fontparse;
@@ -76,6 +77,22 @@ pub fn open(path: &Path) -> Result<Opened, DbError> {
     })
 }
 
+/// Opens a second connection to the database at `path` that can only read. It
+/// neither creates nor migrates, and in WAL mode it is not held up by a
+/// writer: it sees the last commit from before it started reading.
+pub fn open_reader(path: &Path) -> Result<Connection, DbError> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    Ok(conn)
+}
+
+const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
+
 /// Per-connection settings. WAL with `synchronous = NORMAL` makes a commit a
 /// WAL append with no fsync; the WAL is synced at checkpoints. A crash cannot
 /// corrupt the database, but a power loss can drop the last few commits.
@@ -85,7 +102,7 @@ fn configure(conn: &Connection) -> Result<(), DbError> {
     conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get::<_, String>(0))?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
-    conn.busy_timeout(Duration::from_millis(5000))?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
     Ok(())
 }
 
@@ -172,7 +189,8 @@ pub mod sql {
     pub const LIST_FONTS: &str = "
         SELECT fonts.id, fonts.family_name, fonts.subfamily_name, fonts.full_name,
                fonts.postscript_name, font_files.id, font_files.format,
-               font_file_faces.collection_index, fonts.weight, fonts.width, fonts.italic
+               font_file_faces.collection_index, fonts.weight, fonts.width, fonts.italic,
+               font_files.sha256
         FROM fonts
         JOIN font_file_faces ON font_file_faces.font_id = fonts.id
         JOIN font_files ON font_files.id = font_file_faces.font_file_id
@@ -184,6 +202,8 @@ pub mod sql {
         FROM font_files WHERE id = ?1";
 
     pub const GET_FONT_FILE_BY_SHA256: &str = "SELECT id FROM font_files WHERE sha256 = ?1";
+
+    pub const GET_FONT_FILE_ID: &str = "SELECT id FROM font_files WHERE id = ?1";
 
     pub const GET_FONT_FILE_DATA: &str = "SELECT data FROM font_files WHERE id = ?1";
 
@@ -229,6 +249,7 @@ pub mod sql {
         LIST_FONTS,
         GET_FONT_FILE,
         GET_FONT_FILE_BY_SHA256,
+        GET_FONT_FILE_ID,
         GET_FONT_BY_NORMALIZED_NAMES,
         LIST_FONT_FILE_FACES_BY_FILE_ID,
         LIST_FONT_NAMES_BY_FONT_ID,

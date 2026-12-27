@@ -1,16 +1,17 @@
 //! The shared database handle and the threads that use it.
 //!
-//! `rusqlite::Connection` is `Send` but not `Sync`, so the handle is a mutex
-//! rather than a read/write lock. Library work and specimen loads both take
-//! it, which serialises them, and restore taking it waits for any specimen
-//! load to finish.
+//! `rusqlite::Connection` is `Send` but not `Sync`, so library work shares one
+//! connection behind a mutex. Specimen loads each open a connection of their
+//! own that only reads, so they do not wait for a long import or backup. The
+//! file must not be swapped under them, so they hold [`Reading`]'s read lock
+//! and restore, taking its write lock, waits for them to finish.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockWriteGuard};
 use std::thread::JoinHandle;
 
 use bfm_core::CancelToken;
-use bfm_core::db::{self, Database, DbError};
+use bfm_core::db::{self, Connection, Database, DbError};
 use futures::StreamExt as _;
 use futures::channel::{mpsc, oneshot};
 use futures::stream::ReadyChunks;
@@ -22,9 +23,18 @@ pub enum LibraryState {
     Closed,
 }
 
+/// Whether readers may open the library file. Follows [`LibraryState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    Allowed,
+    Refused,
+}
+
+/// Where both are locked, `state` is locked first.
 #[derive(Clone)]
 pub struct Library {
     state: Arc<Mutex<LibraryState>>,
+    reading: Arc<RwLock<Reading>>,
     path: PathBuf,
 }
 
@@ -32,11 +42,20 @@ pub struct Library {
 #[error("the font library is not open")]
 pub struct LibraryClosed;
 
+#[derive(Debug, thiserror::Error)]
+pub enum ReadError {
+    #[error(transparent)]
+    Closed(#[from] LibraryClosed),
+    #[error(transparent)]
+    Open(#[from] DbError),
+}
+
 impl Library {
     pub fn new(database: Database) -> Self {
         let path = database.path().to_path_buf();
         Self {
             state: Arc::new(Mutex::new(LibraryState::Open(database))),
+            reading: Arc::new(RwLock::new(Reading::Allowed)),
             path,
         }
     }
@@ -57,11 +76,34 @@ impl Library {
         }
     }
 
+    /// Runs `work` with a connection of its own that only reads. It does not
+    /// wait for [`Self::with`], and sees what was last committed.
+    pub fn read<T>(&self, work: impl FnOnce(&Connection) -> T) -> Result<T, ReadError> {
+        // Declared before the connection, so it is released after it closes.
+        let reading = self.reading.read().unwrap_or_else(PoisonError::into_inner);
+        match *reading {
+            Reading::Allowed => {
+                let conn = db::open_reader(&self.path)?;
+                Ok(work(&conn))
+            }
+            Reading::Refused => Err(LibraryClosed.into()),
+        }
+    }
+
+    /// Waits for every reader to finish and refuses new ones. Readers that
+    /// arrive while the guard is held wait to learn what it leaves behind.
+    fn stop_reading(&self) -> RwLockWriteGuard<'_, Reading> {
+        let mut reading = self.reading.write().unwrap_or_else(PoisonError::into_inner);
+        *reading = Reading::Refused;
+        reading
+    }
+
     /// Closes the connection and runs `swap` while no one can use it, then
     /// reopens the library if its file exists. A failed file swap therefore
     /// never silently creates an empty library.
     pub fn swap_file<T>(&self, swap: impl FnOnce(&Path) -> T) -> (T, Result<(), ReopenError>) {
         let mut state = self.lock();
+        let mut reading = self.stop_reading();
         if let LibraryState::Open(database) = std::mem::replace(&mut *state, LibraryState::Closed) {
             // A close error leaves nothing to recover; the swap reports its own.
             let _ = database.close();
@@ -69,7 +111,10 @@ impl Library {
         let swapped = swap(&self.path);
         let reopened = if self.path.exists() {
             db::open(&self.path)
-                .map(|opened| *state = LibraryState::Open(opened.database))
+                .map(|opened| {
+                    *state = LibraryState::Open(opened.database);
+                    *reading = Reading::Allowed;
+                })
                 .map_err(ReopenError::Open)
         } else {
             Err(ReopenError::Missing(self.path.clone()))
@@ -80,6 +125,7 @@ impl Library {
     /// Drops the connection. Called once every worker has finished.
     pub fn close(&self) {
         let mut state = self.lock();
+        let _reading = self.stop_reading();
         if let LibraryState::Open(database) = std::mem::replace(&mut *state, LibraryState::Closed) {
             let _ = database.close();
         }
@@ -234,9 +280,96 @@ fn conclude<T>(cancel: &CancelToken, result: Result<T, oneshot::Canceled>) -> Ou
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use futures::executor::block_on;
 
     use super::*;
+
+    fn library(dir: &Path) -> Library {
+        Library::new(db::open(&dir.join("fonts.db")).unwrap().database)
+    }
+
+    fn count_files(conn: &Connection) -> i64 {
+        conn.query_row("SELECT count(*) FROM font_files", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn reading_does_not_wait_for_library_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = library(dir.path());
+        // Were the lock shared, this would never return.
+        let count = library.with(|database| {
+            let tx = database.conn_mut().transaction().unwrap();
+            tx.execute_batch(
+                "INSERT INTO font_files (sha256, original_filename, format, byte_size, \
+                 face_count, data) VALUES ('x', 'x', 'ttf', 0, 1, x'')",
+            )
+            .unwrap();
+            let before = library.read(count_files).unwrap();
+            tx.commit().unwrap();
+            (before, library.read(count_files).unwrap())
+        });
+        assert_eq!(count.unwrap(), (0, 1));
+    }
+
+    #[test]
+    fn readers_only_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let written = library(dir.path())
+            .read(|conn| conn.execute("DELETE FROM font_files", []))
+            .unwrap();
+        assert!(written.is_err());
+    }
+
+    #[test]
+    fn a_swap_waits_for_readers_and_reading_resumes_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = library(dir.path());
+        let (started, wait_started) = std::sync::mpsc::channel();
+        let (finish, wait_finish) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let reader = library.clone();
+            let read = scope.spawn(move || {
+                reader.read(|_| {
+                    started.send(()).unwrap();
+                    wait_finish.recv().unwrap();
+                    Instant::now()
+                })
+            });
+            wait_started.recv().unwrap();
+            let swap = scope.spawn(|| library.swap_file(|_| Instant::now()));
+            finish.send(()).unwrap();
+            let read_ended = read.join().unwrap().unwrap();
+            let (swapped, reopened) = swap.join().unwrap();
+            reopened.unwrap();
+            assert!(swapped >= read_ended);
+        });
+        assert_eq!(library.read(count_files).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_closed_library_refuses_readers() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = library(dir.path());
+        library.read(count_files).unwrap();
+        library.close();
+        assert!(matches!(
+            library.read(count_files),
+            Err(ReadError::Closed(_))
+        ));
+        // No reader was left holding the write-ahead log.
+        assert!(!dir.path().join("fonts.db-wal").exists());
+
+        let missing = self::library(dir.path());
+        let (_, reopened) = missing.swap_file(|path| std::fs::remove_file(path).unwrap());
+        assert!(matches!(reopened, Err(ReopenError::Missing(_))));
+        assert!(matches!(
+            missing.read(count_files),
+            Err(ReadError::Closed(_))
+        ));
+    }
 
     #[test]
     fn work_resolves_to_its_result() {

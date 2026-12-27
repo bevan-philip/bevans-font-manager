@@ -15,7 +15,7 @@ use bfm_core::install::{
 };
 use bfm_core::library::{self, FontRow};
 use bfm_core::sysfonts;
-use bfm_core::{CancelToken, FontFileId, FontId, SecretString};
+use bfm_core::{CancelToken, Cancelled, FontFileId, FontId, SecretString};
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{Theme, WindowExt as _, v_flex};
@@ -27,7 +27,7 @@ use crate::model::{
     ScanReport, Scope, Selection, TreeMove,
 };
 use crate::passphrase::{Confirmation, PassphraseForm, Submit};
-use crate::specimen::{self, FamilyLine, LoadedFonts, Specimen};
+use crate::specimen::{self, FamilyLine, Layout, LoadedFonts, Specimen};
 use crate::worker::{Library, Outcome, Step, Workers};
 
 mod render;
@@ -100,6 +100,9 @@ pub struct AppView {
     library: Library,
     workers: Workers,
     rows: Vec<FontRow>,
+    /// How many of `rows` each scope would show. Like `families`, set by
+    /// `apply_filter`, which follows every change to `rows` or `knowledge`.
+    scope_counts: [usize; 3],
     /// The rows the search and scope keep, grouped by family.
     families: Vec<Family>,
     expanded: HashSet<FamilyKey>,
@@ -178,6 +181,7 @@ impl AppView {
             library,
             workers,
             rows: Vec::new(),
+            scope_counts: [0; 3],
             families: Vec::new(),
             expanded: HashSet::new(),
             items: Vec::new(),
@@ -224,6 +228,10 @@ impl AppView {
 
     pub fn families(&self) -> &[Family] {
         &self.families
+    }
+
+    pub fn scope_counts(&self) -> [usize; 3] {
+        self.scope_counts
     }
 
     pub fn items(&self) -> &[ListItem] {
@@ -443,6 +451,7 @@ impl AppView {
         let query = self.search.read(cx).value();
         let rows = model::filter_rows(&self.rows, &query, self.scope, &self.knowledge);
         self.families = model::group_families(rows);
+        self.scope_counts = model::scope_counts(&self.rows, &self.knowledge);
         self.relist(cx);
     }
 
@@ -505,7 +514,7 @@ impl AppView {
 
     fn clear_selection(&mut self) {
         self.selected = None;
-        self.preview = Preview::NONE;
+        self.show(Preview::NONE);
     }
 
     /// Selects a list row and loads its specimen, unless the specimen already
@@ -519,10 +528,11 @@ impl AppView {
         let faces = self.selected_faces();
         let ids: Vec<FontId> = faces.iter().map(|f| f.font_id).collect();
         if !self.preview.shows(&ids) {
-            match item {
-                ListItem::Face { .. } => self.load_face_specimen(faces, cx),
-                ListItem::Family(_) => self.load_family_specimen(faces, cx),
-            }
+            let layout = match item {
+                ListItem::Face { .. } => Layout::Face,
+                ListItem::Family(_) => Layout::Family,
+            };
+            self.load_specimen(layout, faces, cx);
         }
         cx.notify();
     }
@@ -541,120 +551,95 @@ impl AppView {
             .scroll_to_item(next, ScrollStrategy::Center);
     }
 
-    /// Starts a specimen load for `faces` and returns its request number. A
-    /// load that finishes after another has started is discarded.
-    fn begin_load(&mut self, faces: &[FontRow]) -> u64 {
-        // A new specimen starts at its top, not where the last one was left.
-        self.specimen_scroll.set_offset(Point::default());
+    /// Starts a specimen load for `faces` and returns its request number and
+    /// the token that is cancelled once another preview replaces it.
+    fn begin_load(&mut self, faces: &[FontRow]) -> (u64, CancelToken) {
         self.next_request += 1;
-        self.preview = Preview {
+        let request = self.next_request;
+        let superseded = CancelToken::new();
+        self.show(Preview {
             faces: faces.iter().map(|f| f.font_id).collect(),
             specimen: Specimen::Loading {
-                request: self.next_request,
+                request,
+                superseded: superseded.clone(),
             },
-        };
-        self.next_request
+        });
+        (request, superseded)
     }
 
-    /// Reads and renames each face off the UI thread (under the library
-    /// lock), then hands the results to `finish` back on the UI thread, unless
-    /// the selection moved on.
-    fn load_faces(
-        &mut self,
-        faces: Vec<FontRow>,
-        finish: impl FnOnce(
-            &mut Self,
-            Vec<(FontRow, Result<specimen::PreparedFace, String>)>,
-            &mut Context<Self>,
-        ) -> Specimen
-        + 'static,
-        cx: &mut Context<Self>,
-    ) {
+    /// Replaces the preview, stopping its load if it is still loading. The new
+    /// one starts at its top, not where the last one was left.
+    fn show(&mut self, preview: Preview) {
+        if let Specimen::Loading { superseded, .. } = &self.preview.specimen {
+            superseded.cancel();
+        }
+        self.specimen_scroll.set_offset(Point::default());
+        self.preview = preview;
+    }
+
+    /// Shows `faces`, at once if the text system has them all. Otherwise the
+    /// others are read and renamed off the UI thread, then shown unless the
+    /// selection moved on.
+    fn load_specimen(&mut self, layout: Layout, faces: Vec<FontRow>, cx: &mut Context<Self>) {
+        let wanted: Vec<_> = faces
+            .iter()
+            .map(|row| (row.clone(), self.loaded_fonts.get(row).cloned()))
+            .collect();
+        if wanted.iter().all(|(_, loaded)| loaded.is_some()) {
+            let lines = wanted
+                .into_iter()
+                .filter_map(|(row, loaded)| Some(FamilyLine::new(row, loaded?)))
+                .collect();
+            let ids = faces.iter().map(|f| f.font_id).collect();
+            self.show(Preview {
+                faces: ids,
+                specimen: layout.specimen(lines),
+            });
+            return;
+        }
         // Once the workers have shut down the window is closing, so the
         // preview left loading is never seen.
-        let request = self.begin_load(&faces);
+        let (request, superseded) = self.begin_load(&faces);
         let library = self.library.clone();
-        let Ok(prepared) = self.workers.spawn(move |_| {
+        let Ok(fetched) = self.workers.spawn(move |closing| {
             library
-                .with(|db| {
-                    faces
-                        .into_iter()
-                        .map(|row| {
-                            let face = library::face_data(
-                                db.conn(),
-                                row.font_file_id,
-                                row.collection_index,
-                            )
-                            .map_err(|e| e.to_string())
-                            .and_then(|face| specimen::prepare(&face));
-                            (row, face)
-                        })
-                        .collect::<Vec<_>>()
-                })
+                .read(|conn| specimen::fetch(conn, wanted, &[closing, &superseded]))
                 .map_err(|e| e.to_string())
         }) else {
             return;
         };
         cx.spawn(async move |this, cx| {
-            let prepared = match prepared.await {
-                Outcome::Done(prepared) => prepared,
+            let fetched = match fetched.await {
+                Outcome::Done(Ok(Err(Cancelled))) => return,
+                Outcome::Done(Ok(Ok(faces))) => Ok(faces),
+                Outcome::Done(Err(e)) => Err(e),
                 Outcome::Panicked => Err("the preview stopped unexpectedly".to_string()),
                 Outcome::ShutDown => return,
             };
             this.update(cx, |view, cx| {
                 let current = matches!(
                     view.preview.specimen,
-                    Specimen::Loading { request: r } if r == request
+                    Specimen::Loading { request: r, .. } if r == request
                 );
                 if !current {
                     return;
                 }
-                let specimen = match prepared {
-                    Ok(faces) => finish(view, faces, cx),
+                view.preview.specimen = match fetched {
+                    Ok(faces) => layout.specimen(
+                        faces
+                            .into_iter()
+                            .map(|(row, face)| {
+                                FamilyLine::new(row, view.loaded_fonts.take_in(face, cx))
+                            })
+                            .collect(),
+                    ),
                     Err(e) => Specimen::Unavailable(e),
                 };
-                view.preview.specimen = specimen;
                 cx.notify();
             })
             .ok();
         })
         .detach();
-    }
-
-    fn load_face_specimen(&mut self, faces: Vec<FontRow>, cx: &mut Context<Self>) {
-        self.load_faces(
-            faces,
-            |view, faces, cx| {
-                let loaded = match faces.into_iter().next() {
-                    Some((_, face)) => face.and_then(|face| view.loaded_fonts.load(face, cx)),
-                    None => Err("the face is no longer in the library".into()),
-                };
-                match loaded {
-                    Ok(font) => Specimen::Ready(font),
-                    Err(e) => Specimen::Unavailable(e),
-                }
-            },
-            cx,
-        );
-    }
-
-    fn load_family_specimen(&mut self, faces: Vec<FontRow>, cx: &mut Context<Self>) {
-        self.load_faces(
-            faces,
-            |view, faces, cx| {
-                Specimen::Family(
-                    faces
-                        .into_iter()
-                        .map(|(row, face)| FamilyLine {
-                            font_id: row.font_id,
-                            style_name: row.subfamily_name,
-                            font: face.and_then(|face| view.loaded_fonts.load(face, cx)),
-                        })
-                        .collect(),
-                )
-            },
-            cx,
-        );
     }
 
     // ------------------------------------------------------------------
@@ -1170,7 +1155,7 @@ impl AppView {
         if self.busy() {
             return;
         }
-        // Specimen loads hold the library lock, so the swap waits for them.
+        // The swap waits for specimen loads, so stop the running one.
         self.clear_selection();
         self.run(
             "Decrypting and restoring library...",
