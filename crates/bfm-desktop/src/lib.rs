@@ -7,4 +7,5 @@ pub mod assets;
 pub mod model;
 pub mod passphrase;
 pub mod specimen;
+pub mod spinner;
 pub mod worker;
