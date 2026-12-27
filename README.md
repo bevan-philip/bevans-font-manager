@@ -1,5 +1,12 @@
 # Bevan's Font Manager
 
+## Human 
+This is meant to be a fairly minimal font manager application. It stores fonts into a database (that can be easily backed up and restored), and installs them onto the operating system.
+
+Most font managers are designer-focused: they aim to support hot loading fonts (to avoid overwhelming the font cache, I believe?), and comparing fonts. We're a bit narrower: install is only onto the OS, there are some minor preview options but they're fairly minimal.
+
+## LLM
+
 A font library manager with a GPUI desktop app.
 
 ```sh
@@ -10,10 +17,3 @@ The library is in `crates/bfm-core` and the app in `crates/bfm-desktop`. Each
 module's doc comment says what it does and why; start from the two `lib.rs`
 files.
 
-## Verified by hand
-
-On Windows 11, against a copy of the real 886-face library: the window, list
-and counts, and the specimen of a face extracted from a 64-face OTC, drawn in
-its own weight. The startup error window. Simulated input was not available,
-so clicks, drag and drop, dialogs, install and the native file pickers were
-not exercised by hand. macOS and Linux have not been run.
