@@ -41,7 +41,7 @@ pub fn prepare(reader: &mut FaceReader<'_>, row: &FontRow) -> Result<PreparedFac
     })
 }
 
-pub fn font(family: SharedString, style: FaceStyle) -> Font {
+fn font(family: SharedString, style: FaceStyle) -> Font {
     Font {
         family,
         features: FontFeatures::default(),
@@ -66,9 +66,22 @@ pub fn font(family: SharedString, style: FaceStyle) -> Font {
 pub struct LoadedFonts(HashMap<SharedString, Result<Font, String>>);
 
 impl LoadedFonts {
+    /// How loading this face went, if it has been tried.
+    pub fn get(&self, row: &FontRow) -> Option<&Result<Font, String>> {
+        self.0.get(&family(row))
+    }
+
+    /// The font of a fetched face, loading it if it is only prepared.
+    pub fn take_in(&mut self, face: Fetched, cx: &App) -> Result<Font, String> {
+        match face {
+            Fetched::Loaded(font) => font,
+            Fetched::Prepared(face) => face.and_then(|face| self.load(face, cx)),
+        }
+    }
+
     /// Loads `face` if it is new, checking that the text system resolves its
     /// family to the face itself rather than silently falling back.
-    pub fn load(&mut self, face: PreparedFace, cx: &App) -> Result<Font, String> {
+    fn load(&mut self, face: PreparedFace, cx: &App) -> Result<Font, String> {
         if let Some(outcome) = self.0.get(&face.family) {
             return outcome.clone();
         }
@@ -89,12 +102,50 @@ impl LoadedFonts {
     }
 }
 
+/// A face a worker hands back: one the text system already had when the load
+/// started, or one read since.
+pub enum Fetched {
+    Loaded(Result<Font, String>),
+    Prepared(Result<PreparedFace, String>),
+}
+
 /// One face of a family specimen: its style name and how it loaded.
 #[derive(Clone)]
 pub struct FamilyLine {
     pub font_id: FontId,
     pub style_name: String,
     pub font: Result<Font, String>,
+}
+
+impl FamilyLine {
+    pub fn new(row: FontRow, font: Result<Font, String>) -> Self {
+        Self {
+            font_id: row.font_id,
+            style_name: row.subfamily_name,
+            font,
+        }
+    }
+}
+
+/// Which specimen a selection gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    Face,
+    Family,
+}
+
+impl Layout {
+    /// The finished specimen of these faces.
+    pub fn specimen(self, lines: Vec<FamilyLine>) -> Specimen {
+        match self {
+            Layout::Family => Specimen::Family(lines),
+            Layout::Face => match lines.into_iter().next().map(|line| line.font) {
+                Some(Ok(font)) => Specimen::Ready(font),
+                Some(Err(e)) => Specimen::Unavailable(e),
+                None => Specimen::Unavailable("the face is no longer in the library".into()),
+            },
+        }
+    }
 }
 
 /// What the specimen area shows.

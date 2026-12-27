@@ -182,6 +182,17 @@ fn an_empty_library_then_imports_select_and_search(cx: &mut TestAppContext) {
         }
     });
 
+    // Going back to faces already shown needs no worker: the specimen is
+    // there at once.
+    view.update(cx, |v, cx| v.select_index(1, cx));
+    view.read_with(cx, |v, _| {
+        assert!(matches!(v.specimen(), Specimen::Family(lines) if lines.len() == 2))
+    });
+    view.update(cx, |v, cx| v.select_index(3, cx));
+    view.read_with(cx, |v, _| {
+        assert!(matches!(v.specimen(), Specimen::Ready(_)))
+    });
+
     // The typographic fixture keeps Go Regular's full name, so it matches too.
     view.update_in(cx, |v, window, cx| v.set_query("  GO reg ", window, cx));
     view.read_with(cx, |v, _| {
