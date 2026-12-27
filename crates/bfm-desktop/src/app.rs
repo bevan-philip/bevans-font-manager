@@ -670,6 +670,8 @@ impl AppView {
     }
 
     fn pick_and_import(&mut self, directories: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // GPUI's open dialog has no extension filter, so unsupported files can
+        // be picked; the import rejects them.
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: !directories,
             directories,
@@ -1117,6 +1119,7 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // GPUI's open dialog has no extension filter, so check here.
         let is_age = path
             .extension()
             .and_then(|e| e.to_str())
