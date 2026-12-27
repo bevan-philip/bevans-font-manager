@@ -265,7 +265,8 @@ pub fn scope_label(scope: Scope, count: usize, known: bool) -> String {
 }
 
 /// The identity of a family: its normalised typographic family name, so
-/// "Inter" and "inter" are one family, as they are in a face key.
+/// "Inter" and "inter" are one family, as they are in a face key. Grouping by
+/// typographic family matches Windows Settings.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FamilyKey(String);
 

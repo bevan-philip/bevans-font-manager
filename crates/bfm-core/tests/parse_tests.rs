@@ -41,12 +41,14 @@ fn collection_faces_are_regular_and_bold() {
     assert_eq!(parsed.faces[1].collection_index, 1);
 }
 
+/// The fixture is Go Regular with its name ID 2 records zeroed.
 #[test]
 fn missing_subfamily_defaults_to_regular() {
     let parsed = fontparse::parse(&fixture("missing-subfamily.ttf")).unwrap();
     assert_eq!(parsed.faces[0].names.subfamily, "Regular");
 }
 
+/// The fixture is Go Regular with its name ID 1 records zeroed.
 #[test]
 fn missing_family_rejects_the_file() {
     let error = fontparse::parse(&fixture("missing-family.ttf")).unwrap_err();
@@ -54,12 +56,15 @@ fn missing_family_rejects_the_file() {
     assert!(error.to_string().contains("missing family name"));
 }
 
+/// The fixture is Go Regular with name IDs 1, 4 and 6 set to `"false"` and a
+/// valid name ID 16 added, as some webfont kits leave a font.
 #[test]
 fn placeholder_family_with_typographic_name_imports_under_it() {
     let parsed = fontparse::parse(&fixture("sentinel-family-with-typographic.ttf")).unwrap();
     assert_eq!(parsed.faces[0].names.family, "Anton");
 }
 
+/// The same corruption without a name ID 16, so no real family name is left.
 #[test]
 fn placeholder_family_without_typographic_name_is_rejected() {
     let error = fontparse::parse(&fixture("sentinel-family-without-typographic.ttf")).unwrap_err();
@@ -68,6 +73,9 @@ fn placeholder_family_without_typographic_name_is_rejected() {
     assert!(message.contains("\"false\""), "{message}");
 }
 
+/// The fixture is Go Regular with valid but different legacy names (IDs 1 and
+/// 2: `Foo Black`, `Regular`) and typographic names (IDs 16 and 17: `Foo`,
+/// `Black`), so the typographic names are not just a fallback for broken ones.
 #[test]
 fn typographic_names_take_precedence() {
     let parsed = fontparse::parse(&fixture("typographic-family-precedence.ttf")).unwrap();

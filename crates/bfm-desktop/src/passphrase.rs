@@ -78,7 +78,9 @@ impl PassphraseForm {
         }
     }
 
-    /// Blanks both fields. Called however the dialog closes.
+    /// Blanks both fields. Called however the dialog closes. The submitted
+    /// `SecretString` is zeroed when dropped, but the text inputs keep their
+    /// own copies, which cannot be zeroed; blanking them is the best available.
     pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for input in std::iter::once(&self.first).chain(self.repeat.iter()) {
             input.update(cx, |state, cx| state.set_value("", window, cx));

@@ -9,7 +9,8 @@ fn ttf_otf_and_ttc_store_files_and_faces() {
     let mut lib = TestLibrary::new();
     let ttf = library::import_file(lib.db.conn_mut(), &fixture_path("go-regular.ttf")).unwrap();
     assert_eq!(ttf.face_count, 1);
-    // The OTF fixture has the same bytes, so it is a duplicate file.
+    // The OTF fixture has the same bytes (TrueType outlines included), so it is
+    // a duplicate file.
     let otf = library::import_file(lib.db.conn_mut(), &fixture_path("go-regular.otf"));
     assert!(matches!(otf, Err(ImportError::DuplicateFile(_))), "{otf:?}");
 
@@ -86,6 +87,7 @@ fn duplicate_files_and_faces_are_rejected() {
     assert_eq!(lib.count("fonts"), 1);
 }
 
+/// The fixture is a collection of two Go Regular faces.
 #[test]
 fn conflicting_collection_is_rejected_whole() {
     let mut lib = TestLibrary::new();
