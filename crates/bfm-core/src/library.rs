@@ -143,18 +143,18 @@ pub fn import_file(conn: &mut Connection, path: &Path) -> Result<Imported, Impor
 }
 
 fn store(tx: &Transaction<'_>, prepared: &PreparedImport) -> Result<Imported, ImportError> {
+    // Cached: a folder import runs all of these for every file.
     let existing: Option<i64> = tx
-        .query_row(sql::GET_FONT_FILE_BY_SHA256, [&prepared.sha256], |row| {
-            row.get(0)
-        })
+        .prepare_cached(sql::GET_FONT_FILE_BY_SHA256)?
+        .query_row([&prepared.sha256], |row| row.get(0))
         .optional()?;
     if existing.is_some() {
         return Err(ImportError::DuplicateFile(prepared.path.clone()));
     }
+    let mut find_font = tx.prepare_cached(sql::GET_FONT_BY_NORMALIZED_NAMES)?;
     for face in &prepared.faces {
-        let existing: Option<i64> = tx
+        let existing: Option<i64> = find_font
             .query_row(
-                sql::GET_FONT_BY_NORMALIZED_NAMES,
                 (
                     fontparse::normalize_comparison(&face.names.family),
                     fontparse::normalize_comparison(&face.names.subfamily),
@@ -170,8 +170,7 @@ fn store(tx: &Transaction<'_>, prepared: &PreparedImport) -> Result<Imported, Im
         }
     }
 
-    let file_id: i64 = tx.query_row(
-        sql::CREATE_FONT_FILE,
+    let file_id: i64 = tx.prepare_cached(sql::CREATE_FONT_FILE)?.query_row(
         (
             &prepared.sha256,
             &prepared.original_filename,
@@ -183,13 +182,14 @@ fn store(tx: &Transaction<'_>, prepared: &PreparedImport) -> Result<Imported, Im
         |row| row.get(0),
     )?;
 
-    let mut insert_name = tx.prepare(sql::CREATE_FONT_NAME)?;
+    let mut insert_font = tx.prepare_cached(sql::CREATE_FONT)?;
+    let mut insert_face = tx.prepare_cached(sql::CREATE_FONT_FILE_FACE)?;
+    let mut insert_name = tx.prepare_cached(sql::CREATE_FONT_NAME)?;
     for face in &prepared.faces {
         let names = &face.names;
         let normalized_optional =
             |value: &Option<String>| value.as_deref().map(fontparse::normalize_comparison);
-        let font_id: i64 = tx.query_row(
-            sql::CREATE_FONT,
+        let font_id: i64 = insert_font.query_row(
             rusqlite::params![
                 names.family,
                 names.subfamily,
@@ -210,10 +210,7 @@ fn store(tx: &Transaction<'_>, prepared: &PreparedImport) -> Result<Imported, Im
             ],
             |row| row.get(0),
         )?;
-        tx.execute(
-            sql::CREATE_FONT_FILE_FACE,
-            (file_id, font_id, face.collection_index as i64),
-        )?;
+        insert_face.execute((file_id, font_id, face.collection_index as i64))?;
         for record in &face.raw_names {
             insert_name.execute((
                 font_id,
