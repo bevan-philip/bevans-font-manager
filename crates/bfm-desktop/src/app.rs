@@ -13,9 +13,9 @@ use bfm_core::backup::{self, Overwrite, WorkFactor};
 use bfm_core::install::{
     self, InstallEnv, InstallProgress, InstallResult, InstallTarget, InstalledSource,
 };
-use bfm_core::library::{self, FaceReader, FontRow};
+use bfm_core::library::{self, FontRow};
 use bfm_core::sysfonts;
-use bfm_core::{CancelToken, FontFileId, FontId, SecretString};
+use bfm_core::{CancelToken, Cancelled, FontFileId, FontId, SecretString};
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{Theme, WindowExt as _, v_flex};
@@ -27,7 +27,7 @@ use crate::model::{
     ScanReport, Scope, Selection, TreeMove,
 };
 use crate::passphrase::{Confirmation, PassphraseForm, Submit};
-use crate::specimen::{self, FamilyLine, Fetched, Layout, LoadedFonts, Specimen};
+use crate::specimen::{self, FamilyLine, Layout, LoadedFonts, Specimen};
 use crate::worker::{Library, Outcome, Step, Workers};
 
 mod render;
@@ -505,7 +505,7 @@ impl AppView {
 
     fn clear_selection(&mut self) {
         self.selected = None;
-        self.preview = Preview::NONE;
+        self.show(Preview::NONE);
     }
 
     /// Selects a list row and loads its specimen, unless the specimen already
@@ -542,23 +542,30 @@ impl AppView {
             .scroll_to_item(next, ScrollStrategy::Center);
     }
 
-    /// Starts a specimen load for `faces` and returns its request number. A
-    /// load that finishes after another has started is discarded.
-    fn begin_load(&mut self, faces: &[FontRow]) -> u64 {
+    /// Starts a specimen load for `faces` and returns its request number and
+    /// the token that is cancelled once another preview replaces it.
+    fn begin_load(&mut self, faces: &[FontRow]) -> (u64, CancelToken) {
         self.next_request += 1;
-        self.show(
-            faces.iter().map(|f| f.font_id).collect(),
-            Specimen::Loading {
-                request: self.next_request,
+        let request = self.next_request;
+        let superseded = CancelToken::new();
+        self.show(Preview {
+            faces: faces.iter().map(|f| f.font_id).collect(),
+            specimen: Specimen::Loading {
+                request,
+                superseded: superseded.clone(),
             },
-        );
-        self.next_request
+        });
+        (request, superseded)
     }
 
-    /// Shows a new specimen from its top, not where the last one was left.
-    fn show(&mut self, faces: Vec<FontId>, specimen: Specimen) {
+    /// Replaces the preview, stopping its load if it is still loading. The new
+    /// one starts at its top, not where the last one was left.
+    fn show(&mut self, preview: Preview) {
+        if let Specimen::Loading { superseded, .. } = &self.preview.specimen {
+            superseded.cancel();
+        }
         self.specimen_scroll.set_offset(Point::default());
-        self.preview = Preview { faces, specimen };
+        self.preview = preview;
     }
 
     /// Shows `faces`, at once if the text system has them all. Otherwise the
@@ -575,42 +582,35 @@ impl AppView {
                 .filter_map(|(row, loaded)| Some(FamilyLine::new(row, loaded?)))
                 .collect();
             let ids = faces.iter().map(|f| f.font_id).collect();
-            self.show(ids, layout.specimen(lines));
+            self.show(Preview {
+                faces: ids,
+                specimen: layout.specimen(lines),
+            });
             return;
         }
         // Once the workers have shut down the window is closing, so the
         // preview left loading is never seen.
-        let request = self.begin_load(&faces);
+        let (request, superseded) = self.begin_load(&faces);
         let library = self.library.clone();
-        let Ok(fetched) = self.workers.spawn(move |_| {
+        let Ok(fetched) = self.workers.spawn(move |closing| {
             library
-                .read(|conn| {
-                    let mut reader = FaceReader::new(conn);
-                    wanted
-                        .into_iter()
-                        .map(|(row, loaded)| {
-                            let face = match loaded {
-                                Some(font) => Fetched::Loaded(font),
-                                None => Fetched::Prepared(specimen::prepare(&mut reader, &row)),
-                            };
-                            (row, face)
-                        })
-                        .collect::<Vec<_>>()
-                })
+                .read(|conn| specimen::fetch(conn, wanted, &[closing, &superseded]))
                 .map_err(|e| e.to_string())
         }) else {
             return;
         };
         cx.spawn(async move |this, cx| {
             let fetched = match fetched.await {
-                Outcome::Done(fetched) => fetched,
+                Outcome::Done(Ok(Err(Cancelled))) => return,
+                Outcome::Done(Ok(Ok(faces))) => Ok(faces),
+                Outcome::Done(Err(e)) => Err(e),
                 Outcome::Panicked => Err("the preview stopped unexpectedly".to_string()),
                 Outcome::ShutDown => return,
             };
             this.update(cx, |view, cx| {
                 let current = matches!(
                     view.preview.specimen,
-                    Specimen::Loading { request: r } if r == request
+                    Specimen::Loading { request: r, .. } if r == request
                 );
                 if !current {
                     return;

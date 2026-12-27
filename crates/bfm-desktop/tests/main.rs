@@ -151,8 +151,19 @@ fn an_empty_library_then_imports_select_and_search(cx: &mut TestAppContext) {
         assert!(!matches!(v.specimen(), Specimen::None));
     });
 
+    // Selecting something else stops the load of what was selected before.
+    view.update(cx, |v, cx| {
+        v.select_index(1, cx);
+        let Specimen::Loading { superseded, .. } = v.specimen().clone() else {
+            panic!("Go has not been shown before, so it has to load");
+        };
+        assert!(!superseded.is_cancelled());
+        v.select_index(0, cx);
+        assert!(superseded.is_cancelled());
+        v.select_index(1, cx);
+    });
+
     // A family's specimen has a line for each face, regular before bold.
-    view.update(cx, |v, cx| v.select_index(1, cx));
     specimen_settled(cx, &harness.workers, &view);
     view.read_with(cx, |v, _| {
         let Specimen::Family(lines) = v.specimen() else {

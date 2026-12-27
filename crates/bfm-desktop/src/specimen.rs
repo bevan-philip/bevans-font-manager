@@ -9,9 +9,10 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use bfm_core::FontId;
+use bfm_core::db::Connection;
 use bfm_core::fontparse::FaceStyle;
 use bfm_core::library::{FaceReader, FontRow};
+use bfm_core::{CancelToken, Cancelled, FontId};
 use gpui_kit::{App, Font, FontFeatures, FontStyle, FontWeight, SharedString};
 
 /// A face ready to load: renamed bytes and how to ask for it.
@@ -28,8 +29,8 @@ pub fn family(row: &FontRow) -> SharedString {
     format!("bfm-{digest}-{}", row.collection_index).into()
 }
 
-/// Reads and renames a face. Runs off the UI thread.
-pub fn prepare(reader: &mut FaceReader<'_>, row: &FontRow) -> Result<PreparedFace, String> {
+/// Reads and renames a face.
+fn prepare(reader: &mut FaceReader<'_>, row: &FontRow) -> Result<PreparedFace, String> {
     let family = family(row);
     let bytes = reader
         .renamed_face(row.font_file_id, row.collection_index, &family)
@@ -109,6 +110,29 @@ pub enum Fetched {
     Prepared(Result<PreparedFace, String>),
 }
 
+/// Reads the faces not loaded yet, keeping the order. Stops between faces once
+/// any of `stops` is cancelled. Runs off the UI thread.
+pub fn fetch(
+    conn: &Connection,
+    faces: Vec<(FontRow, Option<Result<Font, String>>)>,
+    stops: &[&CancelToken],
+) -> Result<Vec<(FontRow, Fetched)>, Cancelled> {
+    let mut reader = FaceReader::new(conn);
+    faces
+        .into_iter()
+        .map(|(row, loaded)| {
+            for stop in stops {
+                stop.check()?;
+            }
+            let face = match loaded {
+                Some(font) => Fetched::Loaded(font),
+                None => Fetched::Prepared(prepare(&mut reader, &row)),
+            };
+            Ok((row, face))
+        })
+        .collect()
+}
+
 /// One face of a family specimen: its style name and how it loaded.
 #[derive(Clone)]
 pub struct FamilyLine {
@@ -155,12 +179,53 @@ pub enum Specimen {
     None,
     /// The selection's bytes are being read; `request` identifies this load,
     /// so a load that finishes after the selection changed is discarded.
+    /// Cancelling `superseded` stops one that has not finished.
     Loading {
         request: u64,
+        superseded: CancelToken,
     },
     /// A selected face.
     Ready(Font),
     Unavailable(String),
     /// A selected family: a line for each listed face.
     Family(Vec<FamilyLine>),
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use bfm_core::{db, library};
+
+    use super::*;
+
+    #[test]
+    fn fetching_reads_missing_faces_in_order_until_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut database = db::open(&dir.path().join("fonts.db")).unwrap().database;
+        let file =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/fonts/go-regular-bold.ttc");
+        library::import_file(database.conn_mut(), &file).unwrap();
+        let rows = library::list_fonts(database.conn()).unwrap();
+        let known = font(family(&rows[0]), rows[0].style);
+        let wanted = || {
+            vec![
+                (rows[0].clone(), Some(Ok(known.clone()))),
+                (rows[1].clone(), None),
+            ]
+        };
+
+        let stop = CancelToken::new();
+        let faces = fetch(database.conn(), wanted(), &[&stop]).unwrap();
+        assert!(matches!(&faces[0].1, Fetched::Loaded(Ok(font)) if *font == known));
+        let Fetched::Prepared(Ok(bold)) = &faces[1].1 else {
+            panic!("expected a prepared face");
+        };
+        assert_eq!(bold.family, family(&rows[1]));
+        assert_ne!(family(&rows[0]), family(&rows[1]));
+
+        stop.cancel();
+        let running = CancelToken::new();
+        assert!(fetch(database.conn(), wanted(), &[&running, &stop]).is_err());
+    }
 }
