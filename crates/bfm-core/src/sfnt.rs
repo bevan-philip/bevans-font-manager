@@ -300,10 +300,12 @@ pub fn directory_sizing(count: usize) -> (u16, u16, u16) {
 /// The sfnt checksum: the sum of big-endian u32 words, with the last partial
 /// word zero-padded.
 pub fn checksum(data: &[u8]) -> u32 {
-    data.chunks(4).fold(0u32, |sum, chunk| {
-        let mut word = [0u8; 4];
-        word[..chunk.len()].copy_from_slice(chunk);
-        sum.wrapping_add(u32::from_be_bytes(word))
+    // Whole words apart from the tail, so the loop vectorises.
+    let (words, tail) = data.as_chunks::<4>();
+    let mut last = [0u8; 4];
+    last[..tail.len()].copy_from_slice(tail);
+    words.iter().chain([&last]).fold(0u32, |sum, word| {
+        sum.wrapping_add(u32::from_be_bytes(*word))
     })
 }
 
@@ -424,6 +426,8 @@ mod tests {
     fn checksum_pads_the_last_word() {
         assert_eq!(checksum(&[0, 0, 0, 1, 0, 0, 0, 2]), 3);
         assert_eq!(checksum(&[1]), 0x0100_0000);
+        assert_eq!(checksum(&[0, 0, 0, 1, 0, 2, 3]), 0x0002_0301);
+        assert_eq!(checksum(&[]), 0);
     }
 
     #[test]
