@@ -16,6 +16,10 @@ use crate::sfnt;
 /// collections the table directory too.
 const FIRST_READ: usize = 4096;
 
+/// The parser only checks that `cmap` is there and long enough for the
+/// encoding records it declares; the count is in the first 4 bytes.
+const CMAP_PREFIX: usize = 4;
+
 /// A font file and the parts of it read so far.
 ///
 /// Loading skips what is malformed instead of reporting it: the parser that
@@ -60,7 +64,26 @@ impl<R: Read + Seek> SparseFile<R> {
 
     /// Reads what [`crate::fontparse::parse`] looks at in every face.
     pub fn load_names(&mut self) -> io::Result<()> {
-        self.load(0, self.bytes.len())
+        let Ok(offsets) = sfnt::face_offsets(&self.bytes) else {
+            return Ok(());
+        };
+        for base in offsets {
+            self.load_directory(base)?;
+            let Ok(directory) = sfnt::table_directory(&self.bytes, base) else {
+                continue;
+            };
+            for record in directory.records {
+                let length = record.length as usize;
+                match &record.tag {
+                    b"head" | b"maxp" | b"name" | b"OS/2" => {
+                        self.load(record.offset as usize, length)?
+                    }
+                    b"cmap" => self.load(record.offset as usize, length.min(CMAP_PREFIX))?,
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The file's length in bytes, with every part not yet loaded zero.

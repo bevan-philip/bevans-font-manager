@@ -81,6 +81,28 @@ fn a_face_extracts_the_same_from_a_sparse_file() {
 }
 
 #[test]
+fn names_parse_the_same_from_a_sparse_file() {
+    for data in whole_and_damaged() {
+        let mut file = SparseFile::open(Cursor::new(&data)).unwrap();
+        file.load_names().unwrap();
+        assert_eq!(fontparse::parse(file.bytes()), fontparse::parse(&data));
+    }
+}
+
+#[test]
+fn names_are_a_small_part_of_a_file() {
+    let data = fixture("go-regular-bold.ttc");
+    let mut source = Counting {
+        inner: Cursor::new(&data),
+        read: 0,
+    };
+    let mut file = SparseFile::open(&mut source).unwrap();
+    file.load_names().unwrap();
+    drop(file);
+    assert!(source.read < data.len() / 10, "{}", source.read);
+}
+
+#[test]
 fn one_face_of_a_collection_reads_only_its_own_tables() {
     let data = fixture("go-regular-bold.ttc");
     let face = sfnt::extract_face(&data, 1).unwrap().len();

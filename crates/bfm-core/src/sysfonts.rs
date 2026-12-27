@@ -143,7 +143,7 @@ pub enum ScanError {
 }
 
 /// Parses every supported file under the scan directories with the import
-/// parser. Missing directories are skipped; unreadable or unparseable files
+/// parser, reading only the parts of each file it looks at. Missing directories are skipped; unreadable or unparseable files
 /// are recorded and do not stop the walk.
 pub fn scan(locations: &Locations, cancel: &CancelToken) -> Result<ScanResult, ScanError> {
     let mut result = ScanResult::default();
