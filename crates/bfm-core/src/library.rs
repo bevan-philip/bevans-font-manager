@@ -7,7 +7,8 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::blob::Blob;
+use rusqlite::{Connection, DatabaseName, OptionalExtension, Transaction, TransactionBehavior};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -15,6 +16,7 @@ use crate::db::sql;
 use crate::fontparse::{self, FaceKey, FaceStyle, FontFormat, ParseError, ParsedFace};
 use crate::ids::{CancelToken, Cancelled, FontFileId, FontId};
 use crate::sfnt::{self, SfntError};
+use crate::sparse::SparseFile;
 
 /// The row every front end works with. Never carries font bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -417,44 +419,56 @@ pub enum FaceDataError {
     Sfnt(#[from] SfntError),
     #[error(transparent)]
     Db(#[from] rusqlite::Error),
+    #[error("read font file: {0}")]
+    Read(#[from] std::io::Error),
 }
 
 /// Reads faces out of the library one after another.
+///
+/// It keeps the last file open, so consecutive faces of a collection read
+/// their shared parts once, and it reads nothing a face does not use.
 pub struct FaceReader<'conn> {
     conn: &'conn Connection,
+    open: Option<(FontFileId, SparseFile<Blob<'conn>>)>,
 }
 
 impl<'conn> FaceReader<'conn> {
     pub fn new(conn: &'conn Connection) -> Self {
-        Self { conn }
+        Self { conn, open: None }
     }
 
-    /// See [`face_data`].
+    /// The standalone bytes of one face: the stored file, or the face
+    /// extracted from a collection.
     pub fn face(
         &mut self,
         file: FontFileId,
         collection_index: u32,
     ) -> Result<Vec<u8>, FaceDataError> {
-        face_data(self.conn, file, collection_index)
+        let stored = match self.open.take() {
+            Some((id, stored)) if id == file => stored,
+            _ => open_stored(self.conn, file)?,
+        };
+        let (_, stored) = self.open.insert((file, stored));
+        stored.load_face(collection_index)?;
+        Ok(sfnt::extract_face(stored.bytes(), collection_index)?.into_owned())
     }
 }
 
-/// The standalone bytes of one face: the stored file, or the face extracted
-/// from a collection.
+fn open_stored(conn: &Connection, file: FontFileId) -> Result<SparseFile<Blob<'_>>, FaceDataError> {
+    // Opening a BLOB of a missing row fails with a generic error.
+    conn.prepare_cached(sql::GET_FONT_FILE_ID)?
+        .query_row([file], |_| Ok(()))
+        .optional()?
+        .ok_or(FaceDataError::FileNotFound(file))?;
+    let blob = conn.blob_open(DatabaseName::Main, "font_files", "data", file.0, true)?;
+    Ok(SparseFile::open(blob)?)
+}
+
+/// [`FaceReader::face`] for a single face.
 pub fn face_data(
     conn: &Connection,
     file: FontFileId,
     collection_index: u32,
 ) -> Result<Vec<u8>, FaceDataError> {
-    let data: Vec<u8> = conn
-        .query_row(sql::GET_FONT_FILE_DATA, [file], |row| row.get(0))
-        .optional()?
-        .ok_or(FaceDataError::FileNotFound(file))?;
-    if sfnt::is_collection(&data) {
-        Ok(sfnt::extract_face(&data, collection_index)?.into_owned())
-    } else {
-        // Rejects data too short to be a font, as for a collection.
-        sfnt::extract_face(&data, collection_index)?;
-        Ok(data)
-    }
+    FaceReader::new(conn).face(file, collection_index)
 }

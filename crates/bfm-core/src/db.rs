@@ -186,6 +186,8 @@ pub mod sql {
 
     pub const GET_FONT_FILE_BY_SHA256: &str = "SELECT id FROM font_files WHERE sha256 = ?1";
 
+    pub const GET_FONT_FILE_ID: &str = "SELECT id FROM font_files WHERE id = ?1";
+
     pub const GET_FONT_FILE_DATA: &str = "SELECT data FROM font_files WHERE id = ?1";
 
     pub const DELETE_FONT_FILE: &str = "DELETE FROM font_files WHERE id = ?1";
@@ -230,6 +232,7 @@ pub mod sql {
         LIST_FONTS,
         GET_FONT_FILE,
         GET_FONT_FILE_BY_SHA256,
+        GET_FONT_FILE_ID,
         GET_FONT_BY_NORMALIZED_NAMES,
         LIST_FONT_FILE_FACES_BY_FILE_ID,
         LIST_FONT_NAMES_BY_FONT_ID,

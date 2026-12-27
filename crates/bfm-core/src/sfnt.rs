@@ -123,6 +123,48 @@ pub fn face_offsets(data: &[u8]) -> Result<Vec<u32>, SfntError> {
     }
 }
 
+/// The offset of one face's table directory in a collection. The other faces'
+/// offsets are not looked at.
+pub fn face_offset(collection: &[u8], index: u32) -> Result<u32, SfntError> {
+    if collection.len() < 12 {
+        return Err(SfntError::TooShort);
+    }
+    let count = be_u32(collection, 8);
+    if index >= count {
+        return Err(SfntError::IndexOutOfRange { index, count });
+    }
+    let offset_at = 12 + index as usize * 4;
+    if offset_at + 4 > collection.len() {
+        return Err(SfntError::TruncatedOffsets);
+    }
+    Ok(be_u32(collection, offset_at))
+}
+
+/// How many bytes at the start of a file [`face_offsets`] reads, as its first
+/// 12 bytes declare. May be more than the file holds.
+pub fn header_len(data: &[u8]) -> usize {
+    if data.len() >= 12 && is_collection(data) {
+        (be_u32(data, 8) as usize)
+            .saturating_mul(4)
+            .saturating_add(12)
+    } else {
+        12
+    }
+}
+
+/// The part of a table directory before its records.
+pub const DIRECTORY_HEADER_LEN: usize = 12;
+
+/// How many bytes at `base` [`table_directory`] reads, as the directory's
+/// header declares. May be more than the file holds.
+pub fn directory_len(data: &[u8], base: u32) -> usize {
+    let count_at = base as usize + 4;
+    if count_at + 2 > data.len() {
+        return DIRECTORY_HEADER_LEN;
+    }
+    DIRECTORY_HEADER_LEN + be_u16(data, count_at) as usize * 16
+}
+
 /// Reads the table directory at `base`, bounds-checking the directory and
 /// every table against the file length.
 pub fn table_directory(data: &[u8], base: u32) -> Result<TableDirectory, SfntError> {
@@ -176,15 +218,7 @@ pub fn extract_face(data: &[u8], index: u32) -> Result<Cow<'_, [u8]>, SfntError>
     if !is_collection(data) {
         return Ok(Cow::Borrowed(data));
     }
-    let count = be_u32(data, 8);
-    if index >= count {
-        return Err(SfntError::IndexOutOfRange { index, count });
-    }
-    let offset_at = 12 + index as usize * 4;
-    if offset_at + 4 > data.len() {
-        return Err(SfntError::TruncatedOffsets);
-    }
-    let base = be_u32(data, offset_at);
+    let base = face_offset(data, index)?;
     let directory = table_directory(data, base)?;
     let tables = directory
         .records
