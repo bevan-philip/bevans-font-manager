@@ -1146,7 +1146,7 @@ impl AppView {
         if self.busy() {
             return;
         }
-        // Specimen loads hold the library lock, so the swap waits for them.
+        // The swap waits for specimen loads, so stop the running one.
         self.clear_selection();
         self.run(
             "Decrypting and restoring library...",

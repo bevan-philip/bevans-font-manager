@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub use rusqlite::Connection;
-use rusqlite::Transaction;
+use rusqlite::{OpenFlags, Transaction};
 use thiserror::Error;
 
 use crate::fontparse;
@@ -77,6 +77,22 @@ pub fn open(path: &Path) -> Result<Opened, DbError> {
     })
 }
 
+/// Opens a second connection to the database at `path` that can only read. It
+/// neither creates nor migrates, and in WAL mode it is not held up by a
+/// writer: it sees the last commit from before it started reading.
+pub fn open_reader(path: &Path) -> Result<Connection, DbError> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    Ok(conn)
+}
+
+const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
+
 /// Per-connection settings. WAL with `synchronous = NORMAL` makes a commit a
 /// WAL append with no fsync; the WAL is synced at checkpoints. A crash cannot
 /// corrupt the database, but a power loss can drop the last few commits.
@@ -86,7 +102,7 @@ fn configure(conn: &Connection) -> Result<(), DbError> {
     conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get::<_, String>(0))?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
-    conn.busy_timeout(Duration::from_millis(5000))?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
     Ok(())
 }
 
